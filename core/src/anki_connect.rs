@@ -47,7 +47,11 @@ pub trait AnkiConnectDelegate: Send + Sync {
 
 /// Answer one AnkiConnect request, given as JSON.
 pub fn handle(collection: &CardCollection, request: &str, delegate: &dyn AnkiConnectDelegate) -> String {
-    let mut api = Api { collection, delegate, changed: false };
+    // Clients ask while the app is in the background, so pick up edits made in an
+    // editor since: a removed card mustn't count as a duplicate. When nothing changed,
+    // this only reads the files.
+    let reloaded = collection.reload().unwrap_or(false);
+    let mut api = Api { collection, delegate, changed: reloaded };
     let reply = match serde_json::from_str::<Value>(request) {
         Ok(request) => api.request(&request),
         Err(e) => reply(VERSION, Err(format!("invalid request: {e}"))),
@@ -70,6 +74,7 @@ fn reply(version: u64, result: Result<Value, String>) -> Value {
 const ACTIONS: &[&str] = &[
     "addNote",
     "addNotes",
+    "addTags",
     "apiReflect",
     "areSuspended",
     "canAddNotes",
@@ -77,9 +82,11 @@ const ACTIONS: &[&str] = &[
     "cardsInfo",
     "deckNames",
     "deckNamesAndIds",
+    "deleteNotes",
     "findCards",
     "findNotes",
     "getMediaDirPath",
+    "getNoteTags",
     "getTags",
     "guiBrowse",
     "guiEditNote",
@@ -88,12 +95,16 @@ const ACTIONS: &[&str] = &[
     "modelNamesAndIds",
     "multi",
     "notesInfo",
+    "removeTags",
     "requestPermission",
     "retrieveMediaFile",
     "storeMediaFile",
     "suspend",
     "sync",
     "unsuspend",
+    "updateNote",
+    "updateNoteFields",
+    "updateNoteTags",
     "version",
 ];
 
@@ -378,6 +389,45 @@ impl Api<'_> {
                 Ok(json!(notes.iter().map(|note| self.add(note).ok()).collect::<Vec<_>>()))
             }
 
+            "updateNoteFields" => {
+                self.update_fields(param(params, "note")?)?;
+                Ok(Value::Null)
+            }
+            // Tags first: they don't change the note's id, and new fields may.
+            "updateNote" => {
+                let note = param(params, "note")?;
+                if note.get("tags").is_some() {
+                    let id = param(note, "id")?.as_i64().ok_or("id must be a note id")?;
+                    self.replace_tags(id, &tags_param(note, "tags")?)?;
+                }
+                if note.get("fields").is_some() {
+                    self.update_fields(note)?;
+                }
+                Ok(Value::Null)
+            }
+            "updateNoteTags" => {
+                let id = param(params, "note")?.as_i64().ok_or("note must be an id")?;
+                self.replace_tags(id, &tags_param(params, "tags")?)?;
+                Ok(Value::Null)
+            }
+            "getNoteTags" => {
+                let id = param(params, "note")?.as_i64().ok_or("note must be an id")?;
+                let snapshot = self.snapshot();
+                let entries = snapshot.entries();
+                Ok(json!(note_entry(&entries, id)?.card.tags))
+            }
+            "addTags" | "removeTags" => {
+                self.set_tags(&ids_param(params, "notes")?, &tags_param(params, "tags")?, action == "addTags")?;
+                Ok(Value::Null)
+            }
+            "deleteNotes" => {
+                let cards = self.note_cards(&ids_param(params, "notes")?)?;
+                if self.collection.delete_cards(&cards).map_err(|e| e.to_string())? > 0 {
+                    self.changed = true;
+                }
+                Ok(Value::Null)
+            }
+
             "storeMediaFile" => Ok(json!(self.store_media(params)?)),
             "retrieveMediaFile" => {
                 let name = media_name(str_param(params, "filename")?)?;
@@ -459,34 +509,8 @@ impl Api<'_> {
         let deck = deck_name.split("::").map(str::trim).collect::<Vec<_>>().join("/");
         let model_name = str_param(note, "modelName")?;
         let (model, names) = snapshot.model(model_name)?;
-        let position = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
-
-        // Fields are matched by name regardless of case; others are left out, as in AnkiConnect.
-        let mut html = vec![String::new(); names.len()];
-        let fields = param(note, "fields")?.as_object().ok_or("fields must be an object")?;
-        for (name, value) in fields {
-            let value = value.as_str().ok_or_else(|| format!("field {name} must be text"))?;
-            if let Some(i) = position(name) {
-                html[i] = value.to_string();
-            }
-        }
-        if save_media {
-            for (kind, image) in [("picture", true), ("audio", false), ("video", false)] {
-                let items = match note.get(kind) {
-                    Some(Value::Array(items)) => items.clone(),
-                    Some(item @ Value::Object(_)) => vec![item.clone()],
-                    _ => Vec::new(),
-                };
-                for item in &items {
-                    let file = self.store_media(item)?;
-                    let fields = item.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
-                    for i in fields.iter().filter_map(Value::as_str).filter_map(&position) {
-                        html[i].push_str(&if image { format!(r#"<img src="{file}">"#) } else { format!("[sound:{file}]") });
-                    }
-                }
-            }
-        }
-        let values: Vec<String> = html.iter().map(|h| markdown(h)).collect();
+        let values: Vec<String> =
+            self.fields(note, &names, save_media)?.into_iter().map(|(html, media)| markdown(&format!("{}{media}", html.unwrap_or_default()))).collect();
         let first = values.first().map(|v| plain(v)).unwrap_or_default();
         if first.trim().is_empty() {
             return Err("cannot create note because it is empty".into());
@@ -532,6 +556,119 @@ impl Api<'_> {
                 Prepared::Card(NewCard { deck, kind: CardKind::Cloze, front: cloze, back: String::new(), tags })
             }
         })
+    }
+
+    /// The HTML given for each of `names` in `note`'s `fields`, matched by name
+    /// regardless of case, as in AnkiConnect, and `None` for one not given; with the HTML
+    /// for media in its `picture`, `audio` and `video` that goes in each, saved when
+    /// `save_media` is set.
+    fn fields(&self, note: &Value, names: &[String], save_media: bool) -> Result<Vec<(Option<String>, String)>, String> {
+        let position = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
+        let mut out = vec![(None, String::new()); names.len()];
+        if let Some(fields) = note.get("fields") {
+            for (name, value) in fields.as_object().ok_or("fields must be an object")? {
+                let value = value.as_str().ok_or_else(|| format!("field {name} must be text"))?;
+                if let Some(i) = position(name) {
+                    out[i].0 = Some(value.to_string());
+                }
+            }
+        }
+        if save_media {
+            for (kind, image) in [("picture", true), ("audio", false), ("video", false)] {
+                let items = match note.get(kind) {
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(item @ Value::Object(_)) => vec![item.clone()],
+                    _ => Vec::new(),
+                };
+                for item in &items {
+                    let file = self.store_media(item)?;
+                    let fields = item.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
+                    for i in fields.iter().filter_map(Value::as_str).filter_map(position) {
+                        out[i].1.push_str(&if image { format!(r#"<img src="{file}">"#) } else { format!("[sound:{file}]") });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Change the fields `note` gives of the note with its `id`, and add the media it
+    /// attaches to the end of theirs. Fields not given are kept as written.
+    fn update_fields(&mut self, note: &Value) -> Result<(), String> {
+        let id = param(note, "id")?.as_i64().ok_or("id must be a note id")?;
+        let snapshot = self.snapshot();
+        let entries = snapshot.entries();
+        let entry = note_entry(&entries, id)?;
+        let (model, names) = snapshot.model(&entry.model)?;
+        let card_id = entry.card.id.clone();
+        let old = self.collection.card_fields(&card_id).map_err(|e| e.to_string())?;
+        let given = self.fields(note, &names, true)?;
+        let mut values = old.clone();
+        values.resize(names.len(), String::new());
+        for (i, (html, media)) in given.into_iter().enumerate() {
+            let media = markdown(&media);
+            values[i] = match html {
+                // A cloze's text arrives with Anki's gaps.
+                Some(html) if model == Model::Cloze && i == 0 => text::convert_clozes(&markdown(&html), |_| true).0,
+                Some(html) => markdown(&html),
+                None => values[i].clone(),
+            };
+            if !media.is_empty() {
+                values[i] = format!("{} {media}", values[i].trim_end()).trim_start().to_string();
+            }
+        }
+        if values == old {
+            return Ok(());
+        }
+        let updated = match model {
+            Model::NoteType => self.collection.update_note(&card_id, &values),
+            Model::Basic => self.collection.update_card(&card_id, CardKind::Basic, &values[0], &values[1]),
+            Model::Cloze => {
+                if !values[1].is_empty() {
+                    return Err("amgi's clozes have no Back Extra; leave it empty".into());
+                }
+                self.collection.update_card(&card_id, CardKind::Cloze, &values[0], "")
+            }
+        };
+        updated.map_err(|e| e.to_string())?;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// The card ids of the notes `ids`, one per note, to change their blocks by.
+    fn note_cards(&self, ids: &[i64]) -> Result<Vec<String>, String> {
+        let snapshot = self.snapshot();
+        let entries = snapshot.entries();
+        ids.iter().map(|&id| note_entry(&entries, id).map(|e| e.card.id.clone())).collect()
+    }
+
+    /// Make the note's own tags `tags`, space-separated. `#suspended` is kept, as Anki
+    /// doesn't count suspending as a tag, and tags from the deck's front matter stay.
+    fn replace_tags(&mut self, id: i64, tags: &str) -> Result<(), String> {
+        let wanted: Vec<&str> = tags.split_whitespace().collect();
+        let current = {
+            let snapshot = self.snapshot();
+            let entries = snapshot.entries();
+            note_entry(&entries, id)?.card.tags.clone()
+        };
+        let stale: Vec<&str> = current
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.eq_ignore_ascii_case(crate::parser::SUSPENDED_TAG) && !wanted.iter().any(|w| w.eq_ignore_ascii_case(t)))
+            .collect();
+        let missing: Vec<&str> = wanted.into_iter().filter(|w| !current.iter().any(|t| t.eq_ignore_ascii_case(w))).collect();
+        self.set_tags(&[id], &stale.join(" "), false)?;
+        self.set_tags(&[id], &missing.join(" "), true)
+    }
+
+    /// Add or remove the tags in `tags`, space-separated as Anki gives them, on `notes`.
+    fn set_tags(&mut self, notes: &[i64], tags: &str, present: bool) -> Result<(), String> {
+        let cards = self.note_cards(notes)?;
+        let tags: Vec<String> = tags.split_whitespace().map(String::from).collect();
+        if self.collection.set_tags(&cards, &tags, present).map_err(|e| e.to_string())? > 0 {
+            self.changed = true;
+        }
+        Ok(())
     }
 
     /// Save a media file given as base64 `data` or a local `path`, returning the name
@@ -584,6 +721,20 @@ fn fields_json(entry: &Entry) -> Value {
         .map(|(order, (name, value))| (name.clone(), json!({ "value": value, "order": order })))
         .collect();
     Value::Object(fields)
+}
+
+/// The first card of the note `id`.
+fn note_entry<'e, 's>(entries: &'e [Entry<'s>], id: i64) -> Result<&'e Entry<'s>, String> {
+    entries.iter().find(|e| e.note_id == id).ok_or_else(|| format!("note was not found: {id}"))
+}
+
+/// Tags given as a list or, as some clients send them, space-separated text.
+fn tags_param(params: &Value, name: &str) -> Result<String, String> {
+    match param(params, name)? {
+        Value::String(tags) => Ok(tags.clone()),
+        Value::Array(tags) => Ok(tags.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+        _ => Err(format!("{name} must be text or a list")),
+    }
 }
 
 /// A note as `notesInfo` describes it; `{}` when there's no such note.

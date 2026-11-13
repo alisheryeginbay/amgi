@@ -528,7 +528,7 @@ pub(crate) fn toml_string(s: &str) -> String {
 }
 
 /// A tag without its `#`, or `None` if empty or containing whitespace.
-fn clean_tag(tag: &str) -> Option<String> {
+pub(crate) fn clean_tag(tag: &str) -> Option<String> {
     let tag = tag.trim().trim_start_matches('#');
     (!tag.is_empty() && !tag.contains(char::is_whitespace)).then(|| tag.to_string())
 }
@@ -694,12 +694,9 @@ fn sentence(message: &str) -> String {
     format!("{first}{}.", chars.as_str())
 }
 
-/// Add or remove `#tag` on the card starting at 1-based `line`, in the card's own tag
-/// lines; the rest of the file is kept byte for byte. `None` when no card starts
-/// there or its own tags already say so (a front matter tag cannot be removed here).
-pub fn set_card_tag(source: &str, types: &NoteTypes, line: u32, tag: &str, present: bool) -> Option<String> {
-    let mut lines: Vec<String> = source.split_inclusive('\n').map(String::from).collect();
-    let start = line.checked_sub(1)? as usize;
+/// The lines of the card or note starting at 0-based `start` in `lines`: where it ends
+/// (exclusive) and where its own tag lines start. `None` when no card starts there.
+fn card_span(lines: &[String], types: &NoteTypes, start: usize) -> Option<(usize, usize)> {
     let first = lines.get(start)?.trim_end();
     fn card_marker(l: &str) -> Option<&str> {
         marker(l, "Q:").or(marker(l, "C:"))
@@ -736,6 +733,81 @@ pub fn set_card_tag(source: &str, types: &NoteTypes, line: u32, tag: &str, prese
     while tags_start > start + 1 && tag_line(&lines[tags_start - 1]).is_some() {
         tags_start -= 1;
     }
+    Some((end, tags_start))
+}
+
+/// Replace the card or note starting at 1-based `line` with `block`, keeping its own
+/// tag lines after it, or remove it with the blank line that set it apart when `block`
+/// is `None`. The rest of the file is kept byte for byte. `None` when no card starts there.
+pub fn replace_card(source: &str, types: &NoteTypes, line: u32, block: Option<&str>) -> Option<String> {
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(String::from).collect();
+    let start = line.checked_sub(1)? as usize;
+    let (end, tags_start) = card_span(&lines, types, start)?;
+    let ends_file = end == lines.len();
+    match block {
+        Some(block) => {
+            let mut new: Vec<String> = block.split_inclusive('\n').map(String::from).collect();
+            new.extend(lines[tags_start..end].iter().cloned());
+            // Keep a file without a final newline that way.
+            if ends_file
+                && !source.ends_with('\n')
+                && let Some(last) = new.last_mut()
+            {
+                last.truncate(last.trim_end_matches(['\n', '\r']).len());
+            }
+            lines.splice(start..end, new);
+        }
+        None => {
+            lines.drain(start..end);
+            let blank = |l: Option<&String>| l.is_some_and(|l| l.trim().is_empty());
+            if blank(lines.get(start)) && (start == 0 || blank(lines.get(start - 1))) {
+                lines.remove(start);
+            } else if start == lines.len() && start > 0 && blank(lines.get(start - 1)) {
+                lines.remove(start - 1);
+            }
+        }
+    }
+    Some(lines.concat())
+}
+
+/// The text of the `Q:`/`A:` card at 1-based `line` as written, question then answer,
+/// or of the `C:` card, then an empty string: without its markers and own tags, and
+/// with `[=…]` and gaps kept. `None` when no such card starts there.
+pub fn card_text(source: &str, types: &NoteTypes, line: u32) -> Option<[String; 2]> {
+    let lines: Vec<String> = source.split_inclusive('\n').map(String::from).collect();
+    let start = line.checked_sub(1)? as usize;
+    let (_, tags_start) = card_span(&lines, types, start)?;
+    let first = lines[start].trim_end();
+    let body = lines[start + 1..tags_start].iter().map(|l| l.trim_end().to_string());
+    if let Some(text) = marker(first, "C:") {
+        return Some([join(&std::iter::once(text.to_string()).chain(body).collect::<Vec<_>>()), String::new()]);
+    }
+    let mut question = vec![marker(first, "Q:")?.to_string()];
+    let mut answer: Option<Vec<String>> = None;
+    let mut fence = Fences::default();
+    fence.step(&question[0]);
+    for l in body {
+        match &mut answer {
+            Some(answer) => answer.push(l),
+            None => match marker(&l, "A:").filter(|_| !fence.inside()) {
+                Some(rest) => answer = Some(vec![rest.to_string()]),
+                None => {
+                    fence.step(&l);
+                    question.push(l);
+                }
+            },
+        }
+    }
+    Some([join(&question), join(&answer?)])
+}
+
+/// Add or remove `#tag` on the card starting at 1-based `line`, in the card's own tag
+/// lines; the rest of the file is kept byte for byte. `None` when no card starts
+/// there or its own tags already say so (a front matter tag cannot be removed here).
+pub fn set_card_tag(source: &str, types: &NoteTypes, line: u32, tag: &str, present: bool) -> Option<String> {
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(String::from).collect();
+    let start = line.checked_sub(1)? as usize;
+    let (end, tags_start) = card_span(&lines, types, start)?;
     let matches = |t: &String| t.eq_ignore_ascii_case(tag);
     let has = (tags_start..end).any(|i| tag_line(&lines[i]).is_some_and(|tags| tags.iter().any(matches)));
     if has == present {

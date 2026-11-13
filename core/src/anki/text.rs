@@ -198,6 +198,10 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
             // Cards have no ruby, so a reading follows its text in brackets; `<rp>`
             // holds fallback brackets of its own.
             "rp" if !closing => skip_until = Some("rp"),
+            // Yomitan's caption for a dictionary image, which a card shows itself.
+            "span" if !closing && attribute(tag, "class").is_some_and(|c| c.split_whitespace().any(|c| c == "gloss-image-link-text")) => {
+                skip_until = Some("span")
+            }
             "rt" => out.push(if closing { '）' } else { '（' }),
             "br" | "hr" => out.push('\n'),
             "div" | "p" | "tr" | "ul" | "ol" | "table" | "blockquote" | "h1" | "h2" | "h3"

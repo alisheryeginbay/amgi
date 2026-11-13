@@ -898,6 +898,55 @@ impl CardCollection {
         self.lock().note_block(note).map(|_| ())
     }
 
+    /// Rewrite the card `id`, with the rest of its cloze, as `kind` with `front` and
+    /// `back`, keeping it where it is with its own tags. Returns the ids of the cards it
+    /// makes now; history moves to them when the front changed.
+    pub(crate) fn update_card(&self, id: &str, kind: CardKind, front: &str, back: &str) -> Result<Vec<String>> {
+        let block = parser::write_card(kind, front, back, &[]).map_err(|message| AmgiError::InvalidCard { message })?;
+        self.lock().replace_block(id, &block)
+    }
+
+    /// The fields of the card `id` as written in its file: a note's values, a `Q:` card's
+    /// question and answer, or a `C:` card's text and an empty string.
+    pub(crate) fn card_fields(&self, id: &str) -> Result<Vec<String>> {
+        let inner = self.lock();
+        let card = inner.card(id)?;
+        if let Some(note) = &card.parsed.note {
+            return Ok(note.values.clone());
+        }
+        let source = fs::read_to_string(inner.root.join(&card.path))?;
+        parser::card_text(&source, &inner.note_types, card.parsed.line)
+            .map(Vec::from)
+            .ok_or_else(|| AmgiError::UnknownCard { id: id.to_string() })
+    }
+
+    /// Rewrite the note the card `id` comes from with `values`, as `update_card` does.
+    pub(crate) fn update_note(&self, id: &str, values: &[String]) -> Result<Vec<String>> {
+        let mut inner = self.lock();
+        let card = inner.card(id)?;
+        let note_type = card.parsed.note.as_ref().map(|n| n.note_type.clone()).ok_or_else(|| AmgiError::InvalidCard {
+            message: "This card isn't part of a note.".into(),
+        })?;
+        let path = card.path.clone();
+        let (block, _) = parser::write_note(&note_type, &inner.note_types, values, &[], &path)
+            .map_err(|message| AmgiError::InvalidCard { message })?;
+        inner.replace_block(id, &block)
+    }
+
+    /// Take the cards `ids`, with the rest of their notes and clozes, out of their
+    /// files. Their history stays in the database, so adding them back restores it.
+    /// Returns how many blocks were removed.
+    pub(crate) fn delete_cards(&self, ids: &[String]) -> Result<u32> {
+        self.lock().edit_blocks(ids, |source, types, line| parser::replace_card(source, types, line, None).map(|s| (s, 1)))
+    }
+
+    /// Add or remove `tags` on the cards `ids`, as `set_suspended` does `#suspended`.
+    /// Returns how many tags changed.
+    pub(crate) fn set_tags(&self, ids: &[String], tags: &[String], present: bool) -> Result<u32> {
+        let tags: Vec<String> = tags.iter().filter_map(|t| parser::clean_tag(t)).collect();
+        self.lock().set_tags(ids, &tags, present)
+    }
+
     /// Write decks from another app and replay their review history. Existing files are
     /// never overwritten, and history already here is kept.
     pub fn import(&self, import: Import) -> Result<Imported> {
@@ -1767,22 +1816,46 @@ impl Inner {
     }
 
     fn set_suspended(&mut self, ids: &[String], suspended: bool) -> Result<u32> {
-        // Each card's block once: a cloze's deletions share one.
-        let mut blocks: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+        self.set_tags(ids, &[parser::SUSPENDED_TAG.to_string()], suspended)
+    }
+
+    fn set_tags(&mut self, ids: &[String], tags: &[String], present: bool) -> Result<u32> {
+        self.edit_blocks(ids, |source, types, line| {
+            let mut edited: Option<String> = None;
+            let mut changed = 0;
+            for tag in tags {
+                if let Some(next) = parser::set_card_tag(edited.as_deref().unwrap_or(source), types, line, tag, present) {
+                    edited = Some(next);
+                    changed += 1;
+                }
+            }
+            edited.map(|e| (e, changed))
+        })
+    }
+
+    fn card(&self, id: &str) -> Result<&Card> {
+        Ok(&self.cards[*self.index.get(id).ok_or_else(|| AmgiError::UnknownCard { id: id.to_string() })?])
+    }
+
+    /// Edit the block of each of the cards `ids` once, a cloze's or note's cards sharing
+    /// one, with `edit`, which returns the new source and how many changes it made, or
+    /// `None` for none. Blocks are edited from the bottom of each file up, so a changed
+    /// block never moves one still to edit. Returns the changes made.
+    fn edit_blocks(&mut self, ids: &[String], edit: impl Fn(&str, &parser::NoteTypes, u32) -> Option<(String, u32)>) -> Result<u32> {
+        let mut blocks: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for id in ids {
-            let card = &self.cards[*self.index.get(id).ok_or_else(|| AmgiError::UnknownCard { id: id.clone() })?];
-            blocks.entry(&card.path).or_default().insert(card.parsed.line);
+            let card = self.card(id)?;
+            blocks.entry(card.path.clone()).or_default().insert(card.parsed.line);
         }
         let mut changed = 0;
         for (path, lines) in blocks {
-            let file = self.root.join(path);
+            let file = self.root.join(&path);
             let mut source = fs::read_to_string(&file)?;
             let before = changed;
-            // From the bottom up, so an added line never moves a card still to edit.
             for &line in lines.iter().rev() {
-                if let Some(edited) = parser::set_card_tag(&source, &self.note_types, line, parser::SUSPENDED_TAG, suspended) {
+                if let Some((edited, n)) = edit(&source, &self.note_types, line) {
                     source = edited;
-                    changed += 1;
+                    changed += n;
                 }
             }
             if changed > before {
@@ -1793,6 +1866,43 @@ impl Inner {
         Ok(changed)
     }
 
+    /// Replace the block the card `id` comes from with `block`, keeping its own tags,
+    /// and move history from its cards to the ones it makes now. If the file then
+    /// doesn't make them, it's put back.
+    fn replace_block(&mut self, id: &str, block: &str) -> Result<Vec<String>> {
+        let card = self.card(id)?;
+        let (path, line) = (card.path.clone(), card.parsed.line);
+        let old: Vec<String> =
+            self.cards.iter().filter(|c| c.path == path && c.parsed.line == line).map(|c| c.parsed.id.clone()).collect();
+        let file = self.root.join(&path);
+        let before = fs::read_to_string(&file)?;
+        let source = parser::replace_card(&before, &self.note_types, line, Some(block))
+            .ok_or_else(|| AmgiError::UnknownCard { id: id.to_string() })?;
+        let new: Vec<String> = parser::parse_deck(block, &self.note_types, &path).cards.into_iter().map(|c| c.id).collect();
+        if let Some(other) = new.iter().filter(|id| !old.contains(id)).find_map(|id| self.index.get(id)) {
+            let other = &self.cards[*other];
+            return Err(AmgiError::InvalidCard {
+                message: format!("A card with the same front is already in {}:{}.", other.path, other.parsed.line),
+            });
+        }
+        fs::write(&file, &source)?;
+        self.reload()?;
+        if !new.iter().all(|id| self.index.contains_key(id)) {
+            fs::write(&file, before)?;
+            self.reload()?;
+            return Err(AmgiError::InvalidCard { message: format!("The new text doesn't read back as the same card in {path}.") });
+        }
+        // Cards keep their order, one per gap or rule, so when as many come out as went
+        // in, each takes over the history of the one in its place.
+        if old.len() == new.len() {
+            let moves: Vec<(String, String)> =
+                old.into_iter().zip(new.iter().cloned()).filter(|(o, n)| o != n && !self.index.contains_key(o)).collect();
+            if !moves.is_empty() && self.store.move_history(&moves)? > 0 {
+                self.states = self.store.states()?;
+            }
+        }
+        Ok(new)
+    }
     /// The ids of the cards in `scope`, for the review log; `None` for all of them.
     fn scope_ids(&self, scope: &StudyScope) -> Option<Vec<String>> {
         match scope {

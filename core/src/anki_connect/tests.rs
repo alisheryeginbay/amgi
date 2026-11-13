@@ -154,6 +154,70 @@ fn basic_and_cloze() {
 }
 
 #[test]
+fn update_tag_and_delete() {
+    let deck = "+++\ntags = [\"geo\"]\n+++\n\nQ: Capital of France?\nA: [=Paris]\n#europe\n\nC: The capital of [Italy] is [Rome].\n\n@Vocab\nWord: agua\nMeaning: water\n\nQ: Last?\nA: yes\n";
+    let (dir, c) = collection(&[("note-types/Vocab.toml", VOCAB), ("cards/Geo.md", deck)]);
+    let r = Recorder::default();
+    let v6 = |action: &str, params: Value| call(&c, &r, json!({ "action": action, "params": params, "version": 6 }));
+    let file = || fs::read_to_string(dir.join("cards/Geo.md")).unwrap();
+    let note = |query: &str| v6("findNotes", json!({ "query": query }))["result"][0].as_i64().unwrap();
+    let card = |query: &str| v6("findCards", json!({ "query": query }))["result"][0].clone();
+
+    // A changed front keeps its history, its typed answer and its tags.
+    let france = note("front:capital*");
+    let old = c.cards(StudyScope::All)[0].id.clone();
+    c.answer(old, crate::Rating::Good, None).unwrap();
+    let ok = json!({ "result": null, "error": null });
+    assert_eq!(v6("updateNoteFields", json!({ "note": { "id": france, "fields": { "Front": "Capital of <b>France</b>?" } } })), ok);
+    assert!(file().contains("\n\nQ: Capital of **France**?\nA: [=Paris]\n#europe\n\nC: "), "{}", file());
+    assert_eq!(v6("cardsInfo", json!({ "cards": [card("front:*France*")] }))["result"][0]["reps"], 1);
+    // Back fields keep the id; media goes at the end of its field.
+    let water = note("word:agua");
+    let update = json!({ "note": { "id": water, "fields": { "meaning": "water, <i>still</i>" },
+        "audio": [{ "filename": "agua.mp3", "data": "c291bmQ=", "fields": ["Audio"] }] } });
+    assert_eq!(v6("updateNoteFields", update), ok);
+    assert!(file().contains("@Vocab\nWord: agua\nMeaning: water, *still*\nAudio: ![](@/media/agua.mp3)\n\nQ: Last?"), "{}", file());
+    assert_eq!(note("word:agua"), water);
+    // A cloze's text arrives with Anki's gaps.
+    let italy = note("text:*Italy*");
+    assert_eq!(v6("updateNote", json!({ "note": { "id": italy, "fields": { "Text": "{{c1::Rome}} is in {{c2::Italy}}." } } })), ok);
+    assert!(file().contains("\n\nC: [Rome] is in [Italy].\n\n@Vocab"), "{}", file());
+
+    // Tags: front matter tags stay, as does #suspended.
+    let france = note("front:*France*");
+    assert_eq!(v6("addTags", json!({ "notes": [france, water], "tags": "capital  city" })), ok);
+    assert_eq!(v6("getNoteTags", json!({ "note": france }))["result"], json!(["geo", "europe", "capital", "city"]));
+    assert_eq!(v6("removeTags", json!({ "notes": [france], "tags": "CITY europe geo" })), ok);
+    assert_eq!(v6("getNoteTags", json!({ "note": france }))["result"], json!(["geo", "capital"]));
+    v6("suspend", json!({ "cards": [card("word:agua")] }));
+    assert_eq!(v6("updateNoteTags", json!({ "note": water, "tags": ["new"] })), ok);
+    assert_eq!(v6("getNoteTags", json!({ "note": water }))["result"], json!(["geo", "suspended", "new"]));
+    assert!(file().contains("Audio: ![](@/media/agua.mp3)\n#suspended #new\n"), "{}", file());
+
+    // Deleting takes the blank line that set the note apart.
+    let last = note("front:last*");
+    assert_eq!(v6("deleteNotes", json!({ "notes": [water, last] })), ok);
+    assert!(file().ends_with("\n\nC: [Rome] is in [Italy].\n"), "{}", file());
+    assert_eq!(v6("deleteNotes", json!({ "notes": [water] }))["error"], format!("note was not found: {water}"));
+    assert_eq!(*r.changes.lock().unwrap(), 8);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sees_edits_made_in_the_files() {
+    let (dir, c) = collection(&[("cards/Geo.md", "Q: Capital of France?\nA: Paris\n")]);
+    let r = Recorder::default();
+    let note = json!({ "deckName": "Geo", "modelName": "Basic", "fields": { "Front": "Capital of France?", "Back": "Paris" } });
+    let can_add = || call(&c, &r, json!({ "action": "canAddNotes", "version": 6, "params": { "notes": [note] } }))["result"][0].clone();
+    assert_eq!(can_add(), false);
+    // Removed in an editor, without the app reloading.
+    fs::write(dir.join("cards/Geo.md"), "").unwrap();
+    assert_eq!(can_add(), true);
+    assert_eq!(*r.changes.lock().unwrap(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn errors_and_versions() {
     let (dir, c) = collection(&[]);
     let r = Recorder::default();
@@ -165,7 +229,7 @@ fn errors_and_versions() {
         "invalid media file name: ../x"
     );
     assert_eq!(
-        call(&c, &r, json!({ "action": "apiReflect", "params": { "scopes": ["actions"], "actions": ["addNote", "updateNoteFields"] } })),
+        call(&c, &r, json!({ "action": "apiReflect", "params": { "scopes": ["actions"], "actions": ["addNote", "createDeck"] } })),
         json!({ "scopes": ["actions"], "actions": ["addNote"] })
     );
     assert_eq!(handle(&c, "not json", &r), r#"{"error":"invalid request: expected ident at line 1 column 2","result":null}"#);
@@ -193,5 +257,22 @@ fn server_round_trip() {
     let port = server.port();
     server.stop();
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn yomitan_images() {
+    let (dir, c) = collection(&[]);
+    let r = Recorder::default();
+    // A dictionary image as Yomitan renders it for Anki, and a screenshot.
+    let image = r#"a dog <a class="gloss-image-link" target="_blank" href="yomitan_dictionary_media_1.png" data-path="img/dog.png"><span class="gloss-image-container" style="width: 10em;"><span class="gloss-image-sizer" style="padding-top: 75%;"></span><span class="gloss-image-background" style="--image: url(&quot;yomitan_dictionary_media_1.png&quot;);"></span><span class="gloss-image-container-overlay"></span><img class="gloss-image" width="10" height="7.5" style="width: 100%; height: 100%;" src="yomitan_dictionary_media_1.png"></span><span class="gloss-image-link-text">Image</span></a>"#;
+    let back = format!(r#"{image}<br><img src="yomitan_screenshot_1.png">"#);
+    let added = call(&c, &r, json!({ "action": "addNote", "version": 6, "params": { "note": {
+        "deckName": "Animals", "modelName": "Basic", "fields": { "Front": "dog", "Back": back } } } }));
+    assert!(added["result"].is_i64(), "{added}");
+    assert_eq!(
+        fs::read_to_string(dir.join("cards/Animals.md")).unwrap(),
+        "Q: dog\nA: a dog ![](@/media/yomitan_dictionary_media_1.png)\n![](@/media/yomitan_screenshot_1.png)\n"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
