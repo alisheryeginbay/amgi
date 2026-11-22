@@ -1,6 +1,6 @@
 <script lang="ts">
   // A few SF Symbols–like glyphs, drawn on a 20-unit grid in the current text color.
-  type Name = "speaker" | "speaker-playing" | "speaker-slash" | "photo" | "sparkle" | "retry" | "clock" | "warning";
+  type Name = "speaker" | "speaker-playing" | "speaker-slash" | "photo" | "sparkle" | "retry" | "clock" | "warning" | "eye";
   let { name, size = 16 }: { name: Name; size?: number } = $props();
 </script>
 
@@ -19,6 +19,9 @@
     <!-- Dark on the yellow it's drawn in, like the system's caution sign. -->
     <path d="M10 7.5v4" stroke="#1d1d1f" stroke-width="1.7" stroke-linecap="round" />
     <circle cx="10" cy="14.2" r="1" fill="#1d1d1f" />
+  {:else if name === "eye"}
+    <path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+    <circle cx="10" cy="10" r="2.2" fill="currentColor" />
   {:else if name === "photo"}
     <rect x="2.5" y="4" width="15" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5" />
     <circle cx="7" cy="8.5" r="1.5" fill="currentColor" />

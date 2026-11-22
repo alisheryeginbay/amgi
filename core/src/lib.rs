@@ -712,6 +712,14 @@ impl CardCollection {
         !self.lock().answered.is_empty()
     }
 
+    /// Any card as it would be studied now, to look at without answering it. `None` for
+    /// a card no longer in the collection.
+    pub fn preview_card(&self, card_id: String) -> Result<Option<StudyCard>> {
+        let inner = self.lock();
+        let Some(&i) = inner.index.get(&card_id) else { return Ok(None) };
+        inner.study_card(&inner.cards[i], unix_now()).map(Some)
+    }
+
     /// `None` for a card no longer in the collection.
     pub fn card_info(&self, card_id: String) -> Result<Option<CardInfo>> {
         self.lock().card_info(&card_id, unix_now())

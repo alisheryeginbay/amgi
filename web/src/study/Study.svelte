@@ -60,7 +60,8 @@
   const reviewed = $derived(shown?.reviewed ?? 0);
   const total = $derived(reviewed + (shown?.remaining ?? 0));
   const progress = $derived(total > 0 ? reviewed / total : 0);
-  const showProgress = $derived(shown?.progress ?? true);
+  const preview = $derived(shown?.preview ?? false);
+  const showProgress = $derived((shown?.progress ?? true) && !preview);
 
   // A leech is noted beside the next card's stage for a few seconds.
   const LEECH_SHOWN_MS = 6000;
@@ -150,14 +151,17 @@
   });
 
   /** Space shows the answer, the answer keys (1–4 unless the config file says otherwise)
-   *  rate the card, R replays its sounds. The app forwards these keys while focus is
-   *  elsewhere, so they work without the page taking focus. */
+   *  rate the card, R replays its sounds; in a preview, Space then leaves it. The app
+   *  forwards these keys while focus is elsewhere, so they work without the page taking
+   *  focus. */
   function handleKey(key: string): boolean {
     if (!card || pending) return false;
     key = key.toLowerCase();
     if (key === " " && !revealed) {
       post({ type: "reveal", via: "key" });
-    } else if (app.environment.answerKeys.includes(key) && revealed) {
+    } else if (key === " " && preview) {
+      post({ type: "done" });
+    } else if (app.environment.answerKeys.includes(key) && revealed && !preview) {
       const rating = (app.environment.answerKeys.indexOf(key) + 1) as 1 | 2 | 3 | 4;
       post({ type: "answer", rating, via: "key" });
     } else if (key === "r") {
@@ -194,6 +198,12 @@
           <div class="bar" style:transform="scaleX({progress})"></div>
         </div>
       {/if}
+      {#if preview}
+        <div class="status preview" title="Previewing a card: answering it is left for when it comes up">
+          <Icon name="eye" size={14} />
+          Preview
+        </div>
+      {:else}
       <div class="status {card.stage}">
         <Icon name={stages[card.stage].icon} size={14} />
         {stages[card.stage].label}
@@ -204,6 +214,7 @@
           </span>
         {/if}
       </div>
+      {/if}
       <!-- The sheet stays put while what's on it is dealt anew, so it never blinks. -->
       <div class="sheet">
         {#key deal}
@@ -280,6 +291,10 @@
 
   .status.due :global(svg) {
     color: var(--green);
+  }
+
+  .status.preview :global(svg) {
+    color: var(--accent);
   }
 
   .leech {

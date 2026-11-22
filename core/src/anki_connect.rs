@@ -40,9 +40,12 @@ pub const DEFAULT_PORT: u16 = 8765;
 pub trait AnkiConnectDelegate: Send + Sync {
     /// Cards were added or changed.
     fn cards_changed(&self);
-    /// A client asked to see a note: `path` is its deck file, relative to the
+    /// A client asked to edit a note: `path` is its deck file, relative to the
     /// collection root.
     fn show(&self, path: String);
+    /// A client asked to see a note, as Yomitan's "View note" does: `card_id` is its
+    /// first card.
+    fn preview(&self, card_id: String);
 }
 
 /// Answer one AnkiConnect request, given as JSON.
@@ -453,13 +456,13 @@ impl Api<'_> {
             }
             "getMediaDirPath" => Ok(json!(self.collection.root().join(MEDIA_DIR).to_string_lossy())),
 
-            // amgi has no browser of its own for a search, so the first note found is
-            // shown in its file, as Edit Card does.
+            // amgi has no browser of its own for a search, so the first card found is
+            // previewed in the app.
             "guiBrowse" => {
                 let snapshot = self.snapshot();
                 let found = find(&snapshot, str_param(params, "query")?)?;
                 if let Some(first) = found.first() {
-                    self.delegate.show(first.card.path.clone());
+                    self.delegate.preview(first.card.id.clone());
                 }
                 Ok(json!(found.iter().map(|e| e.card_id).collect::<Vec<_>>()))
             }

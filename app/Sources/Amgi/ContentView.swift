@@ -30,6 +30,7 @@ struct ContentView: View {
         .onAppear {
             model.openCardInfoWindow = { [openWindow] in openWindow(id: "card-info") }
             model.openShortcutsWindow = { [openWindow] in openWindow(id: "keyboard-shortcuts") }
+            model.openMainWindow = { [openWindow] in openWindow(id: "main") }
             model.openSettingsWindow = { [openSettings] in openSettings() }
         }
         .alert(

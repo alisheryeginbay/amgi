@@ -76,6 +76,12 @@ enum Command {
         /// A card id, `path:line` (any line of the card), or a search matching one card.
         card: Vec<String>,
     },
+    /// Show a card in the app, to look at its question and answer without answering it.
+    /// Opens the app if it isn't running.
+    Preview {
+        /// A card id, `path:line` (any line of the card), or a search matching one card.
+        card: Vec<String>,
+    },
     /// Files in the `media` folder that no card links to. Lists them; `--trash` moves
     /// them to the Trash.
     Prune {
@@ -226,6 +232,7 @@ fn main() -> ExitCode {
         Command::Decks => commands::decks(&collection, out),
         Command::Tags => commands::tags(&collection, out),
         Command::Info { card } => commands::info(&collection, out, &card.join(" ")),
+        Command::Preview { card } => commands::preview(&collection, out, &card.join(" ")),
         Command::Prune { trash } => commands::prune(&collection, out, trash),
         Command::Diff { revs, staged, check, reviewed } => commands::diff(&collection, out, &revs, staged, check, reviewed),
         Command::Stats { days, deck, time } => commands::stats(&collection, out, days, deck.as_deref(), time),

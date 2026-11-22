@@ -114,7 +114,25 @@ private struct HelpCommands: Commands {
 }
 
 /// Lets the app take focus and show in the Dock when launched as a bare executable (`swift run`).
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Handles `amgi://` links, set by the model. Links that arrive first, as one that
+    /// launched the app, wait for it.
+    static var onOpenURL: ((URL) -> Void)? {
+        didSet {
+            guard let onOpenURL else { return }
+            pending.forEach(onOpenURL)
+            pending = []
+        }
+    }
+    private static var pending: [URL] = []
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if let handle = Self.onOpenURL { handle(url) } else { Self.pending.append(url) }
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Removes the tab bar and its menu items (Show Tab Bar, Merge All Windows).
         NSWindow.allowsAutomaticWindowTabbing = false

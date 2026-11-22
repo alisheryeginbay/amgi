@@ -176,8 +176,9 @@ private struct MenuAnchorView: NSViewRepresentable {
     }
 }
 
-/// Rating buttons once the answer shows, "Show Answer" before. The keys (Space, 1–4)
-/// are handled by the page; `WebHost` forwards them there while focus is elsewhere.
+/// Rating buttons once the answer shows, "Show Answer" before; a preview has Done in
+/// place of the ratings. The keys (Space, 1–4) are handled by the page; `WebHost`
+/// forwards them there while focus is elsewhere.
 private struct AnswerControls: View {
     @Environment(AppModel.self) private var model
     @Namespace private var glass
@@ -187,7 +188,19 @@ private struct AnswerControls: View {
     var body: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                if revealed {
+                if revealed && model.previewing {
+                    Button {
+                        model.endPreview()
+                    } label: {
+                        Text("Done")
+                            .frame(width: 160, height: 44)
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID("show", in: glass)
+                    .help("Back to studying (Space or Esc)")
+                } else if revealed {
                     ForEach(Rating.allCases) { rating in
                         Button {
                             model.answer(rating, via: .pointer)

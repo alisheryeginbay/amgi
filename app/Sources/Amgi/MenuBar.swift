@@ -8,6 +8,7 @@ let showMenuBarKey = "showMenuBar"
 /// The menu bar item: Amgi's flower, with the number due beside it.
 struct MenuBarLabel: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let due = model.totalDueAndLearning
@@ -16,6 +17,8 @@ struct MenuBarLabel: View {
             if due > 0 { Text("\(due)").monospacedDigit() }
         }
         .accessibilityLabel(due == 0 ? "\(appName): nothing due" : "\(appName): \(due) due")
+        // Always there while the main window may be closed, so a preview can open it.
+        .onAppear { model.openMainWindow = { [openWindow] in openWindow(id: "main") } }
     }
 }
 

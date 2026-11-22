@@ -97,6 +97,18 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>public.app-category.education</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- amgi preview opens amgi://preview?card=…&folder=… to show a card. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>$bundle_id</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>amgi</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

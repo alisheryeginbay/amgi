@@ -34,6 +34,9 @@ export interface StudyState {
   instant: boolean;
   /** Whether the progress bar shows. */
   progress: boolean;
+  /** Whether the card is previewed rather than studied: no stage or progress shows, it
+   *  can't be answered, and Space leaves it once its answer shows. */
+  preview: boolean;
   /** Answers given today. */
   reviewed: number;
   /** Cards still to study today: due, learning and new. */
@@ -64,4 +67,6 @@ export type Input = "key" | "pointer";
 export type Message =
   | { type: "ready" }
   | { type: "reveal"; via: Input }
-  | { type: "answer"; rating: 1 | 2 | 3 | 4; via: Input };
+  | { type: "answer"; rating: 1 | 2 | 3 | 4; via: Input }
+  /** Leave a preview. */
+  | { type: "done" };

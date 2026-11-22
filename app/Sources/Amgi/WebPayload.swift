@@ -47,13 +47,16 @@ struct StudyPayload: Encodable, Equatable {
     let instant: Bool
     /// Whether the progress bar shows.
     let progress: Bool
+    /// Whether the card is previewed rather than studied: it shows no stage or
+    /// progress, and Space leaves it once its answer shows.
+    let preview: Bool
     /// Answers given today, and cards still to study today: due, learning and new.
     let reviewed: UInt32
     let remaining: UInt32
     /// The last answer made its card a leech.
     let leech: LeechNotice?
 
-    enum CodingKeys: CodingKey { case card, revealed, autoplay, instant, progress, reviewed, remaining, leech }
+    enum CodingKeys: CodingKey { case card, revealed, autoplay, instant, progress, preview, reviewed, remaining, leech }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -62,6 +65,7 @@ struct StudyPayload: Encodable, Equatable {
         try c.encode(autoplay, forKey: .autoplay)
         try c.encode(instant, forKey: .instant)
         try c.encode(progress, forKey: .progress)
+        try c.encode(preview, forKey: .preview)
         try c.encode(reviewed, forKey: .reviewed)
         try c.encode(remaining, forKey: .remaining)
         try c.encode(leech, forKey: .leech)
@@ -132,6 +136,8 @@ enum WebMessage {
     case ready
     case reveal(StudyInput)
     case answer(Rating, StudyInput)
+    /// Leave a preview.
+    case done
 
     init?(_ body: Any) {
         guard let body = body as? [String: Any], let type = body["type"] as? String else { return nil }
@@ -139,6 +145,7 @@ enum WebMessage {
         switch type {
         case "ready": self = .ready
         case "reveal": self = .reveal(input)
+        case "done": self = .done
         case "answer":
             guard let n = body["rating"] as? Int, Rating.allCases.indices.contains(n - 1) else { return nil }
             self = .answer(Rating.allCases[n - 1], input)

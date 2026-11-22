@@ -30,8 +30,11 @@ final class AppModel {
     private(set) var today = TodayStats(reviewed: 0, newStudied: 0, newAvailable: 0, dueAvailable: 0, learning: 0, studySecs: 0, secsLeft: nil)
     /// The card being studied, and whether its answer shows.
     private(set) var study: StudyState = .none {
-        didSet { timer.show(study.card?.id) }
+        didSet { timer.show(previewing ? nil : study.card?.id) }
     }
+    /// Whether the card showing is a preview, from `amgi preview` or Yomitan's "View
+    /// note": it can be flipped but not answered, and Done goes back to studying.
+    private(set) var previewing = false
     /// What last showed an answer or rated a card, for whether the change animates.
     private(set) var studyInput: StudyInput = .pointer
     var current: StudyCard? { study.card }
@@ -49,6 +52,9 @@ final class AppModel {
     /// Set by the main window, which can open SwiftUI's windows; the command palette uses them.
     @ObservationIgnored var openSettingsWindow: () -> Void = {}
     @ObservationIgnored var openShortcutsWindow: () -> Void = {}
+    /// Set by the main window and the menu bar item, either of which may be all that's
+    /// open; a preview brings the main window up.
+    @ObservationIgnored var openMainWindow: () -> Void = {}
     var errorMessage: String?
     var importSummary: ImportSummary?
     /// The keys that rate a shown answer, from `~/.config/amgi/config.toml`.
@@ -107,6 +113,55 @@ final class AppModel {
         if let path = UserDefaults.standard.string(forKey: Self.folderKey) {
             open(URL(fileURLWithPath: path))
         }
+        AppDelegate.onOpenURL = { [weak self] in self?.openURL($0) }
+    }
+
+    /// `amgi://preview?card=…&folder=…`, from `amgi preview`: shows that card of that
+    /// folder, opening the folder if none is.
+    func openURL(_ url: URL) {
+        guard url.scheme == "amgi", url.host() == "preview",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let id = items.first(where: { $0.name == "card" })?.value
+        else { return }
+        if let path = items.first(where: { $0.name == "folder" })?.value {
+            let wanted = URL(fileURLWithPath: path).standardizedFileURL
+            if folder == nil { open(wanted) }
+            if let folder, folder.standardizedFileURL.resolvingSymlinksInPath() != wanted.resolvingSymlinksInPath() {
+                showMain()
+                errorMessage = "That card is in \(wanted.lastPathComponent), but \(folder.lastPathComponent) is open. Close Folder and open \(wanted.lastPathComponent) to see it."
+                return
+            }
+        }
+        preview(cardId: id)
+    }
+
+    /// Show any card, its question first, without counting it as studied.
+    func preview(cardId: String) {
+        guard let collection else { return }
+        var card: StudyCard?
+        perform { card = try collection.previewCard(cardId: cardId) }
+        showMain()
+        guard let card else {
+            errorMessage = "That card isn't in the deck files any more."
+            return
+        }
+        previewing = true
+        studyInput = .key
+        study = .question(card)
+    }
+
+    /// Leave a preview for the next card to study.
+    func endPreview() {
+        guard previewing else { return }
+        previewing = false
+        studyInput = .key
+        study = .none
+        loadNext()
+    }
+
+    private func showMain() {
+        openMainWindow()
+        NSApp.activate()
     }
 
     /// Due cards, with reviews capped by the daily limit, which decks share.
@@ -237,6 +292,10 @@ final class AppModel {
         }
         fonts.fetch(for: collection.scripts(), han: EnvironmentPayload.preferredHan)
         loadCardInfo()
+        if previewing {
+            refreshPreview()
+            return
+        }
         // `amgi.toml` may have changed the schedule, so a revealed card's intervals too.
         if current == nil || !revealed { loadNext() } else { refreshIntervals() }
     }
@@ -283,6 +342,7 @@ final class AppModel {
                 autoplay: autoplay,
                 instant: studyInput == .key,
                 progress: progress,
+                preview: previewing,
                 reviewed: today.reviewed,
                 remaining: totalLeft,
                 leech: leechNotice
@@ -299,9 +359,15 @@ final class AppModel {
             let key = event.charactersIgnoringModifiers?.lowercased()
             let window = event.window
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, flags == .command, let window, window.attachedSheet == nil,
+                guard let self, let window, window.attachedSheet == nil,
                       window === self.web.webView.window
                 else { return false }
+                // Esc leaves a preview.
+                if flags.isEmpty, event.keyCode == UInt16(kVK_Escape), self.previewing {
+                    self.endPreview()
+                    return true
+                }
+                guard flags == .command else { return false }
                 if key == "i", let id = self.current?.id {
                     self.showCardInfo(id: id)
                     return true
@@ -323,6 +389,7 @@ final class AppModel {
     func suspendCurrent() {
         guard let collection, let card = current else { return }
         perform { _ = try collection.setSuspended(cardIds: [card.id], suspended: true) }
+        previewing = false
         study = .none
         refresh()
     }
@@ -367,7 +434,7 @@ final class AppModel {
     }
 
     func answer(_ rating: Rating, via input: StudyInput) {
-        guard let collection, case .answer(let card) = study else { return }
+        guard let collection, !previewing, case .answer(let card) = study else { return }
         studyInput = input
         let taken = timer.answer(card.id)
         withAnimation(input.animation) {
@@ -394,6 +461,7 @@ final class AppModel {
         canUndoAnswer = collection.canUndoAnswer()
         leechNotice = nil
         timer.undo(card?.id)
+        previewing = false
         // A card no longer in its file can't be shown, so the next one comes up instead.
         study = card.map(StudyState.answer) ?? .none
         refresh()
@@ -403,6 +471,7 @@ final class AppModel {
         switch message {
         case .reveal(let input): reveal(via: input)
         case .answer(let rating, let input): answer(rating, via: input)
+        case .done: endPreview()
         case .ready: break
         }
     }
@@ -412,6 +481,16 @@ final class AppModel {
         perform {
             update(\.study, try collection.nextCard(scope: .all).map(StudyState.question) ?? .none)
         }
+    }
+
+    /// The previewed card as its file now has it, keeping its side; a card edited out
+    /// of its file ends the preview.
+    private func refreshPreview() {
+        guard let collection, let card = current else { return }
+        var now: StudyCard?
+        perform { now = try collection.previewCard(cardId: card.id) }
+        guard let now else { return endPreview() }
+        update(\.study, revealed ? .answer(now) : .question(now))
     }
 
     /// Recompute the answer button intervals of the card on screen, keeping it revealed.
@@ -612,5 +691,9 @@ private final class AnkiConnectEvents: AnkiConnectDelegate, @unchecked Sendable 
 
     func show(path: String) {
         Task { @MainActor in self.model?.revealInEditor(path: path) }
+    }
+
+    func preview(cardId: String) {
+        Task { @MainActor in self.model?.preview(cardId: cardId) }
     }
 }

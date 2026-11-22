@@ -10,6 +10,7 @@ use super::*;
 struct Recorder {
     changes: Mutex<u32>,
     shown: Mutex<Vec<String>>,
+    previewed: Mutex<Vec<String>>,
 }
 
 impl AnkiConnectDelegate for Recorder {
@@ -18,6 +19,9 @@ impl AnkiConnectDelegate for Recorder {
     }
     fn show(&self, path: String) {
         self.shown.lock().unwrap().push(path);
+    }
+    fn preview(&self, card_id: String) {
+        self.previewed.lock().unwrap().push(card_id);
     }
 }
 
@@ -334,6 +338,11 @@ fn asbplayer_updates_the_last_card() {
     assert_eq!(call(&c, &r, json!({ "action": "updateNoteFields", "params": update, "version": 6 }))["error"], Value::Null);
     assert_eq!(call(&c, &r, json!({ "action": "addTags", "params": { "notes": [id], "tags": "video" }, "version": 6 }))["error"], Value::Null);
     assert_eq!(v6("guiBrowse", json!({ "query": format!("nid:{id}") })).as_array().map(Vec::len), Some(1));
+    // The note's card is previewed in the app.
+    let previewed = r.previewed.lock().unwrap().clone();
+    assert_eq!(previewed.len(), 1);
+    assert_eq!(c.preview_card(previewed[0].clone()).unwrap().map(|card| card.front), Some("bridge".into()));
+    assert_eq!(c.preview_card("missing".into()).unwrap(), None);
 
     let text = fs::read_to_string(dir.join("cards/Words.md")).unwrap();
     let added = crate::meta::format_time(now + 60, 0);

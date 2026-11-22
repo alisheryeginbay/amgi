@@ -41,6 +41,7 @@ struct ShortcutGroup: Identifiable {
             Shortcut("Replay Audio", "R"),
             Shortcut("Suspend Card", "⌘", "S"),
             Shortcut("Card Info", "⌘", "I"),
+            Shortcut("Leave Preview", "Esc"),
         ]),
     ] }
 }

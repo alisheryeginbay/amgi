@@ -335,6 +335,41 @@ pub fn info(c: &CardCollection, out: Output, arg: &str) -> Result {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Opens `amgi://preview`, which the app answers by showing the card, launching first
+/// if it isn't running. A cloze's first gap stands for the card.
+pub fn preview(c: &CardCollection, out: Output, arg: &str) -> Result {
+    let cards = c.cards(StudyScope::All);
+    let card = resolve(c, &cards, arg)?[0];
+    let url = format!(
+        "amgi://preview?card={}&folder={}",
+        percent_encode(&card.id),
+        percent_encode(&c.root().to_string_lossy())
+    );
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(&url)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("couldn't run open: {e}"))?;
+    if !status.success() {
+        return Err("couldn't open Amgi; is Amgi.app installed?".into());
+    }
+    if out.json {
+        return print_json(&json!({ "id": card.id, "path": card.path, "line": card.line }));
+    }
+    println!("Showing {} in Amgi.", style::path(format!("{}:{}", card.path, card.line)));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `s` for a URL's query, with everything but unreserved characters percent-encoded.
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// The rating's name padded to `Again`'s width, in the color of its button in the app.
 fn rating_name(r: Rating) -> String {
     match r {
@@ -956,4 +991,13 @@ pub fn optimize(c: &CardCollection, out: Output, dry_run: bool) -> Result {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn percent_encode_keeps_paths_readable() {
+        assert_eq!(super::percent_encode("/Users/me/My Cards/한"), "/Users/me/My%20Cards/%ED%95%9C");
+        assert_eq!(super::percent_encode("a&b=c?d#e"), "a%26b%3Dc%3Fd%23e");
+    }
 }
