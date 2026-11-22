@@ -132,3 +132,21 @@ test("plays no sounds from a closed fold", () => {
   assert.deepEqual(soundSources("> [!note]+\n> ![](a.mp3)", "deck.md"), ["amgi://collection/a.mp3"]);
   assert.deepEqual(imageSources("> [!note]-\n> ![](a.png)", "deck.md"), ["amgi://collection/a.png"]);
 });
+
+test("shows a shortcut written `++…++` as keys, modifiers in macOS order", () => {
+  const keys = (glyphs: string[]) => `<span class="keys">${glyphs.map((g) => `<kbd>${g}</kbd>`).join("")}</span>`;
+  assert.equal(renderInline("Undo: ++cmd+z++"), `Undo: ${keys(["⌘", "Z"])}`);
+  assert.equal(renderInline("++Shift+Cmd+K++"), keys(["⇧", "⌘", "K"]));
+  assert.equal(renderInline("++ctrl+cmd+f++ or ++esc++"), `${keys(["⌃", "⌘", "F"])} or ${keys(["⎋"])}`);
+  assert.equal(renderInline("++⌘+plus++ and ++f12++"), `${keys(["⌘", "+"])} and ${keys(["F12"])}`);
+  // In a cloze's gap.
+  assert.equal(renderInline("**++opt+tab++**"), `<strong>${keys(["⌥", "⇥"])}</strong>`);
+});
+
+test("leaves `++` that isn't a shortcut as text", () => {
+  assert.equal(renderInline("C++ and C++"), "C++ and C++");
+  assert.equal(renderInline("C++/C++"), "C++/C++");
+  assert.equal(renderInline("++cmd+nonsense++"), "++cmd+nonsense++");
+  assert.equal(renderInline("\\++cmd+z++"), "++cmd+z++");
+  assert.equal(renderInline("`++cmd+z++`"), "<code>++cmd+z++</code>");
+});

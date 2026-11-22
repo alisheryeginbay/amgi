@@ -5,6 +5,7 @@ import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 import { bundledLanguages } from "shiki/langs";
 import githubDark from "@shikijs/themes/github-dark";
 import githubLight from "@shikijs/themes/github-light";
+import { SHORTCUT, shortcutKeys } from "./keys";
 
 /** File extensions shown as sounds rather than images. Anki's `[sound:…]` also takes
  *  video files, of which only the audio is played. */
@@ -91,6 +92,20 @@ function renderer(compact: boolean): Marked {
           if (!match) return undefined;
           return { type: "strong", raw: match[0], text: match[1], tokens: this.lexer.inlineTokens(match[1]) };
         },
+      },
+      // `++cmd+z++`, one `<kbd>` per key.
+      {
+        name: "keys",
+        level: "inline",
+        start: (src: string) => unescapedIndex(src, "++"),
+        tokenizer(src: string) {
+          const match = SHORTCUT.exec(src);
+          const keys = match && shortcutKeys(match[1]);
+          if (!keys) return undefined;
+          return { type: "keys", raw: match[0], keys };
+        },
+        renderer: (token) =>
+          `<span class="keys">${(token.keys as string[]).map((key) => `<kbd>${escapeHTML(key)}</kbd>`).join("")}</span>`,
       },
       {
         name: "math",

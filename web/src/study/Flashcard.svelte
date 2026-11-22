@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import Markdown from "../components/Markdown.svelte";
   import { compare } from "../lib/diff";
+  import { readShortcut, SHORTCUT } from "../lib/keys";
   import { clozeGap, oneLine, renderInline } from "../lib/markdown";
   import type { StudyCard } from "../lib/types";
 
@@ -30,7 +31,14 @@
     const html = renderInline(oneLine(card.typed.replace(media, "")));
     return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
   });
-  const comparison = $derived(revealed && typedText.trim() ? compare(typedText, expected) : null);
+  /** What was typed, with a shortcut such as `cmd+z` read as the keys it names when the
+   *  answer is a shortcut. */
+  const typedAnswer = $derived.by(() => {
+    const answer = card.typed?.trim() ?? "";
+    const whole = SHORTCUT.exec(answer)?.[0] === answer;
+    return (whole && readShortcut(typedText)) || typedText;
+  });
+  const comparison = $derived(revealed && typedAnswer.trim() ? compare(typedAnswer, expected) : null);
   /** What the typing box asks for: the gap's hint, else the note field. */
   const placeholder = $derived(
     card.typedHint ?? (card.typedField ? `Type the ${card.typedField}` : cloze ? "…" : "Type the answer"),
@@ -110,7 +118,7 @@
   {#if shown && comparison}
     <div class="comparison" class:correct={comparison.correct}>
       {#if comparison.correct}
-        <span class="mark" aria-label="Right">✓</span> {typedText.trim()}
+        <span class="mark" aria-label="Right">✓</span> {typedAnswer.trim()}
       {:else}
         <!-- prettier-ignore -->
         <div class="yours"><span class="mark" aria-label="Typed">✗</span> {#each comparison.typed as piece, i (i)}<span class={piece.kind}>{piece.text}</span>{/each}</div>
