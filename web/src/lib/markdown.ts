@@ -260,6 +260,27 @@ function quoteBlock(source: string): Block {
   return { type: "fold", title: renderInline(title.trim() || name), source: body, open: sign === "+" };
 }
 
+/** A quote's Markdown split where a callout line starts a new one, so folds side by
+ *  side stay apart, as the lines of one quote. Lines in code blocks are left alone. */
+function splitCallouts(source: string): string[] {
+  const quotes: string[][] = [];
+  let fence: { char: string; length: number } | null = null;
+  for (const line of source.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence.char && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+    } else if (marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
+      fence = { char: marker[1][0], length: marker[1].length };
+    } else if (CALLOUT.test(line) && quotes.length) {
+      quotes.push([line]);
+      continue;
+    }
+    if (quotes.length) quotes.at(-1)!.push(line);
+    else quotes.push([line]);
+  }
+  return quotes.map((lines) => lines.join("\n"));
+}
+
 /** Text split into runs of quoted lines, with their markers taken off, and the lines
  *  between them. */
 export function splitQuotes(text: string): { quote: boolean; text: string }[] {
@@ -375,7 +396,9 @@ export function parseBlocks(source: string, cardPath: string): Block[] {
     } else {
       for (const run of splitQuotes(part.text)) {
         if (!run.quote) parseMedia(run.text, cardPath, blocks);
-        else if (run.text.trim()) blocks.push(quoteBlock(run.text));
+        else if (run.text.trim()) {
+          for (const quote of splitCallouts(run.text)) if (quote.trim()) blocks.push(quoteBlock(quote));
+        }
       }
     }
   }

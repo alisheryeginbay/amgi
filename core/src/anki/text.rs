@@ -144,10 +144,17 @@ const MATH_TAG: &str = "amgi-math";
 /// at the start of the lines between.
 const QUOTE_OPEN: char = '\u{E011}';
 const QUOTE_CLOSE: char = '\u{E012}';
+/// Indent the lines after this one, which continue a list item, until `INDENT_CLOSE`.
+const INDENT_OPEN: char = '\u{E013}';
+const INDENT_CLOSE: char = '\u{E014}';
+/// A `<details>` with no `<summary>` first, titled as a browser titles it.
+const NO_SUMMARY: char = '\u{E015}';
 
 /// Convert Anki field HTML to inline Markdown on as few lines as needed. Text is
 /// escaped so it renders literally, including `[` and `]` (cloze markup in amgi).
 /// `<blockquote>` becomes a quote and `<details>` a folded one, `> [!note]- Summary`.
+/// A list item's lines after its first are indented under it, and bold set by a
+/// `<span>`'s style, as in Yomitan's sense numbers, is bold too.
 /// Cloze markers `{{c1::…}}` pass through unchanged. Images and sounds link into the
 /// media folder, both as `![](path)`; the app tells them apart by extension.
 pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
@@ -158,6 +165,9 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
     let mut quotes = 0;
     // Where a `<details>`'s summary would go, until something else comes first.
     let mut summary_at: Option<usize> = None;
+    // Open `<li>` elements, and whether each open `<span>` is bold.
+    let mut items = 0;
+    let mut spans: Vec<bool> = Vec::new();
     // Raw-text elements whose content is never shown.
     let mut skip_until: Option<&str> = None;
     let mut rest = html.as_str();
@@ -213,11 +223,15 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
             }
             "details" | "blockquote" if !closing => {
                 quotes += 1;
+                // A list item that starts with one has no line of its own: the quote is
+                // indented in its place.
+                drop_bullet(&mut out);
                 out.push('\n');
                 out.push(QUOTE_OPEN);
                 if name == "details" {
                     out.push_str(if has_attribute(tag, "open") { "[!note]+" } else { "[!note]-" });
                     summary_at = Some(out.len());
+                    out.push(NO_SUMMARY);
                 }
                 out.push('\n');
             }
@@ -229,7 +243,7 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
             }
             // The first thing in a `<details>` names it; a summary anywhere else is a line.
             "summary" if !closing => match summary_at.take() {
-                Some(at) if out[at..].trim().is_empty() => {
+                Some(at) if out[at..].trim_matches(|c: char| c.is_whitespace() || c == NO_SUMMARY).is_empty() => {
                     out.truncate(at);
                     out.push(' ');
                 }
@@ -238,11 +252,39 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
             "summary" => out.push('\n'),
             "rt" => out.push(if closing { '）' } else { '（' }),
             "br" | "hr" => out.push('\n'),
+            // A list item's first block stays on its bullet's line.
             "div" | "p" | "tr" | "ul" | "ol" | "table" | "blockquote" | "h1" | "h2" | "h3"
-            | "h4" | "h5" | "h6" => out.push('\n'),
-            "li" if !closing => out.push_str("\n- "),
+            | "h4" | "h5" | "h6" => {
+                if !at_bullet(&out) {
+                    out.push('\n');
+                }
+            }
+            "li" if !closing => {
+                items += 1;
+                drop_bullet(&mut out);
+                out.push_str("\n- ");
+                out.push(INDENT_OPEN);
+            }
+            "li" if items > 0 => {
+                items -= 1;
+                out.push(INDENT_CLOSE);
+                out.push('\n');
+            }
+            "span" if !closing => {
+                let bold = attribute(tag, "style").is_some_and(|style| bold_style(&style));
+                if bold {
+                    out.push_str("**");
+                }
+                spans.push(bold);
+            }
+            "span" => {
+                if spans.pop() == Some(true) {
+                    close_bold(&mut out);
+                }
+            }
             "td" | "th" if !closing => out.push(' '),
-            "b" | "strong" => out.push_str("**"),
+            "b" | "strong" if !closing => out.push_str("**"),
+            "b" | "strong" => close_bold(&mut out),
             "i" | "em" => out.push('*'),
             "code" | "kbd" => {
                 out.push('`');
@@ -271,6 +313,46 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
         }
     }
     tidy(&out)
+}
+
+/// Whether `out` ends at a list item's bullet, with nothing after it yet.
+fn at_bullet(out: &str) -> bool {
+    let line = out.rsplit('\n').next().unwrap_or_default();
+    line.trim_end_matches(|c: char| c.is_whitespace() || c == INDENT_OPEN) == "-"
+}
+
+/// Take back a bullet nothing has followed yet, keeping the list item's indent.
+fn drop_bullet(out: &mut String) {
+    if at_bullet(out) {
+        let start = out.rfind('\n').map_or(0, |i| i + 1);
+        let indents = out[start..].matches(INDENT_OPEN).count();
+        out.truncate(start);
+        out.extend(std::iter::repeat_n(INDENT_OPEN, indents));
+    }
+}
+
+/// Close bold after any space it ends with, as `**1.** run` rather than `**1. **run`,
+/// which Markdown doesn't read as bold; bold around nothing is dropped.
+fn close_bold(out: &mut String) {
+    let text = out.trim_end_matches([' ', '\n']);
+    let spaces = out[text.len()..].to_string();
+    out.truncate(text.len());
+    if out.ends_with("**") && !out.ends_with("\\**") {
+        out.truncate(out.len() - 2);
+    } else {
+        out.push_str("**");
+    }
+    out.push_str(&spaces);
+}
+
+/// Whether a `style` attribute sets bold: `font-weight: bold`, `bolder`, or 600 up.
+fn bold_style(style: &str) -> bool {
+    style.split(';').any(|rule| {
+        let Some((name, value)) = rule.split_once(':') else { return false };
+        let value = value.trim().to_ascii_lowercase();
+        name.trim().eq_ignore_ascii_case("font-weight")
+            && (value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|w| w >= 600))
+    })
 }
 
 /// Whether an HTML tag has the attribute `name`, with a value or without, as `open` in
@@ -436,23 +518,37 @@ fn needs_escape(c: char, before: Option<&char>, after: Option<&char>) -> bool {
     }
 }
 
-/// Trim lines, drop blank ones (a blank line ends an amgi card), escape lines that
-/// would otherwise start a new card, a quote or read as tags, and start the lines
-/// inside quotes with `>`.
+/// Trim lines, drop blank ones (a blank line ends an amgi card) and bare bullets,
+/// escape lines that would otherwise start a new card, a quote or read as tags, start
+/// the lines inside quotes with `>`, and indent those continuing a list item.
 fn tidy(s: &str) -> String {
-    let mut depth = 0usize;
+    #[derive(PartialEq)]
+    enum Open {
+        Quote,
+        Indent,
+    }
+    // What's open, and whether it opened on the line being read.
+    let mut open: Vec<(Open, bool)> = Vec::new();
     let mut lines = Vec::new();
     for line in s.lines() {
+        open.iter_mut().for_each(|(_, fresh)| *fresh = false);
         let mut text = String::new();
         for c in line.chars() {
             match c {
-                QUOTE_OPEN => depth += 1,
-                QUOTE_CLOSE => depth = depth.saturating_sub(1),
+                QUOTE_OPEN => open.push((Open::Quote, true)),
+                INDENT_OPEN => open.push((Open::Indent, true)),
+                QUOTE_CLOSE | INDENT_CLOSE => {
+                    let kind = if c == QUOTE_CLOSE { Open::Quote } else { Open::Indent };
+                    if let Some(at) = open.iter().rposition(|(o, _)| *o == kind) {
+                        open.remove(at);
+                    }
+                }
+                NO_SUMMARY => text.push_str(" Details"),
                 c => text.push(c),
             }
         }
         let l = text.trim();
-        if l.is_empty() {
+        if l.is_empty() || l == "-" {
             continue;
         }
         let l = match l.get(..2) {
@@ -460,7 +556,25 @@ fn tidy(s: &str) -> String {
             _ if l.starts_with('>') || crate::parser::tag_line(l).is_some() => format!("\\{l}"),
             _ => l.to_string(),
         };
-        lines.push(if depth == 0 { l } else { format!("{} {l}", ">".repeat(depth)) });
+        // A quote holds the line it opens on; an indent starts on the next.
+        let applies: Vec<&Open> = open.iter().filter(|(o, fresh)| *o == Open::Quote || !fresh).map(|(o, _)| o).collect();
+        lines.push(prefix(&applies) + &l);
+    }
+    // Quote markers and list indents, outermost first. A quote may be indented by at
+    // most three spaces, so deeper list indents before it are capped there.
+    fn prefix(open: &[&Open]) -> String {
+        let mut out = String::new();
+        for o in open {
+            match o {
+                Open::Quote if out.trim().is_empty() => out = format!("{}> ", &out[..out.len().min(3)]),
+                Open::Quote => {
+                    out.truncate(out.trim_end().len());
+                    out.push_str("> ");
+                }
+                Open::Indent => out.push_str("  "),
+            }
+        }
+        out
     }
     lines.join("\n")
 }
@@ -688,8 +802,9 @@ mod tests {
             "dog\n> [!note]- Notes\n> Some **text**\n> - one\nafter"
         );
         assert_eq!(md("<details open> <summary>A</summary>x</details>"), "> [!note]+ A\n> x");
-        // Without a summary first, the fold has no title; one later is a line.
-        assert_eq!(md("<details>x<summary>A</summary>y</details>"), "> [!note]-\n> x\n> A\n> y");
+        // Without a summary first, the fold is titled as a browser titles it; a summary
+        // later is a line.
+        assert_eq!(md("<details>x<summary>A</summary>y</details>"), "> [!note]- Details\n> x\n> A\n> y");
         assert_eq!(
             md("<blockquote>a<details><summary>B</summary>c</details></blockquote>"),
             "> a\n>> [!note]- B\n>> c"
@@ -697,9 +812,46 @@ mod tests {
         // Stray closing tags are ignored, and text starting `>` stays text.
         assert_eq!(md("a</details></blockquote>b"), "a\nb");
         assert_eq!(md("&gt; not a quote"), "\\> not a quote");
+        // Folds side by side, and inside each other.
+        assert_eq!(md("<details><summary>A</summary>1</details><details><summary>B</summary>2</details>"), "> [!note]- A\n> 1\n> [!note]- B\n> 2");
+        assert_eq!(
+            md("<details><summary>Outer</summary>a<details><summary>Inner</summary>b</details>c</details>"),
+            "> [!note]- Outer\n> a\n>> [!note]- Inner\n>> b\n> c"
+        );
         assert!(super::has_attribute("details open", "open"));
         assert!(super::has_attribute("details class=x OPEN=\"\"", "open"));
         assert!(!super::has_attribute("details class=opened", "open"));
+    }
+
+    #[test]
+    fn list_items_keep_their_blocks() {
+        // The first block stays on the bullet; the rest is indented under it.
+        assert_eq!(md("<ul><li><div>to run</div><div>He runs every morning.</div></li><li>to flow</li></ul>"), "- to run\n  He runs every morning.\n- to flow");
+        // An item holding only a fold has no bullet of its own.
+        assert_eq!(md("<ul><li><details><summary>Notes</summary>x</details></li><li>next</li></ul>"), "  > [!note]- Notes\n  > x\n- next");
+        // A quote can be indented by at most three spaces.
+        assert_eq!(md("<ul><li>a<ul><li>b<details><summary>N</summary>c</details></li></ul></li></ul>"), "- a\n  - b\n   > [!note]- N\n   > c");
+    }
+
+    #[test]
+    fn styled_bold() {
+        assert_eq!(md(r#"<div><span style="font-weight: bold;">1. </span>to run</div>"#), "**1.** to run");
+        assert_eq!(md(r#"<span style="color: red; FONT-WEIGHT:700">a</span><span style="font-weight: 400">b</span>"#), "**a**b");
+        assert_eq!(md("<b>x </b>y<b> </b>z"), "**x** y z");
+        assert!(!super::bold_style("font-weight: normal; color: bold"));
+    }
+
+    #[test]
+    fn yomitan_glossaries() {
+        // One dictionary, with a list of senses and a fold of notes.
+        let one = r#"<div style="text-align: left;" class="yomitan-glossary"><ul><li data-dictionary="Jitendex"><i>(Jitendex)</i> <span><div class="gloss-sc-div"><ul class="gloss-sc-ul"><li class="gloss-sc-li">to run</li><li class="gloss-sc-li">to flow</li></ul></div><details class="gloss-sc-details"><summary class="gloss-sc-summary">Notes</summary><div class="gloss-sc-div">Often written in kana.</div></details></span></li></ul></div>"#;
+        assert_eq!(md(one), "- *(Jitendex)*\n  - to run\n  - to flow\n  > [!note]- Notes\n  > Often written in kana.");
+        // Several, one numbering its senses in bold text rather than a list.
+        let several = r#"<div style="text-align: left;" class="yomitan-glossary"><ol><li data-dictionary="A"><i>(A)</i> <div><span style="font-weight: bold;">1. </span>to run</div><div><span style="font-weight: bold;">2. </span>to manage</div></li><li data-dictionary="B"><i>(B)</i> to run; to dash<details><summary>Examples</summary><div lang="ja">毎朝走る。</div><div>I run every morning.</div></details></li></ol></div>"#;
+        assert_eq!(
+            md(several),
+            "- *(A)*\n  **1.** to run\n  **2.** to manage\n- *(B)* to run; to dash\n  > [!note]- Examples\n  > 毎朝走る。\n  > I run every morning."
+        );
     }
 
     #[test]

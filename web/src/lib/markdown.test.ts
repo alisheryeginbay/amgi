@@ -127,6 +127,23 @@ test("folds a quote that starts `[!type]-` or `[!type]+` under its first line", 
   assert.deepEqual(parseBlocks("> [!note]x", "deck.md")[0], { type: "quote", source: "[!note]x" });
 });
 
+test("keeps folds side by side apart, and folds inside folds", () => {
+  const blocks = parseBlocks("> [!note]- A\n> one\n> [!note]- B\n> two", "deck.md");
+  assert.deepEqual(blocks, [
+    { type: "fold", title: "A", source: "one", open: false },
+    { type: "fold", title: "B", source: "two", open: false },
+  ]);
+  // A quote that a fold follows ends there.
+  assert.deepEqual(parseBlocks("> plain\n> [!tip]+ C\n> three", "deck.md").map((block) => block.type), ["quote", "fold"]);
+  // A fold inside one stays inside it.
+  const outer = parseBlocks("> [!note]- Outer\n> a\n>> [!note]- Inner\n>> b", "deck.md");
+  assert.equal(outer.length, 1);
+  if (outer[0].type !== "fold") throw new Error("not a fold");
+  assert.deepEqual(parseBlocks(outer[0].source, "deck.md").map((block) => block.type), ["text", "fold"]);
+  // In code, it's code.
+  assert.equal(parseBlocks("> ```\n> [!note]- x\n> ```", "deck.md")[0].type, "quote");
+});
+
 test("plays no sounds from a closed fold", () => {
   assert.deepEqual(soundSources("> [!note]-\n> ![](a.mp3)", "deck.md"), []);
   assert.deepEqual(soundSources("> [!note]+\n> ![](a.mp3)", "deck.md"), ["amgi://collection/a.mp3"]);

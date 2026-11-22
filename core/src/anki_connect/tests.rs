@@ -301,6 +301,15 @@ fn yomitan_details_fold() {
         "Q: dog\nA: a pet\n> [!note]- Other meanings\n> - to follow\n<!-- added: 2026-11-13T16:41:12Z -->\n"
     );
     assert_eq!(crate::parser::parse(&file).cards[0].back, "a pet\n> [!note]- Other meanings\n> - to follow");
+
+    // A list item's indented lines stay indented in the file and the card.
+    let back = "<ul><li><div>to run</div><div>He runs every morning.</div></li></ul>";
+    let added = call(&c, &r, json!({ "action": "addNote", "version": 6, "params": { "note": {
+        "deckName": "Animals", "modelName": "Basic", "fields": { "Front": "run", "Back": back } } } }));
+    assert!(added["result"].is_i64(), "{added}");
+    let file = fs::read_to_string(dir.join("cards/Animals.md")).unwrap();
+    assert!(file.contains("Q: run\nA: - to run\n  He runs every morning.\n"), "{file}");
+    assert_eq!(crate::parser::parse(&file).cards[1].back, "- to run\n  He runs every morning.");
     fs::remove_dir_all(dir).unwrap();
 }
 
