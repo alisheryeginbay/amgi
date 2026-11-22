@@ -32,7 +32,10 @@ export type Block =
   /** A fenced code block, highlighted once its language is loaded. */
   | { type: "code"; html: string; language: string }
   /** Lines starting `>`, as Markdown with those markers taken off. */
-  | { type: "quote"; source: string };
+  | { type: "quote"; source: string }
+  /** A quote starting `[!type]-` or `[!type]+`, folded under its first line, `title`
+   *  as HTML. `+` starts it open. */
+  | { type: "fold"; title: string; source: string; open: boolean };
 
 const escapes: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const escapeHTML = (s: string) => s.replace(/[&<>"']/g, (c) => escapes[c]);
@@ -224,6 +227,24 @@ export function splitFences(source: string): Part[] {
 /** Up to three spaces, `>` and an optional space, as in CommonMark. */
 const QUOTE = /^ {0,3}> ?/;
 
+/** A quote's first line naming a callout, `[!note]- Title`, as in Obsidian: its type,
+ *  `+` or `-` when it folds, and its title. Kept in step with `callout_len` in
+ *  `core/src/parser.rs`. */
+const CALLOUT = /^\[!([\w-]+)\]([+-]?)(?:[ \t]+(.*))?$/;
+
+/** A quote's Markdown as a block: a fold when it starts with a folding callout, and
+ *  otherwise a quote, without the marker of a callout that doesn't fold. */
+function quoteBlock(source: string): Block {
+  const [first, ...rest] = source.split("\n");
+  const callout = CALLOUT.exec(first);
+  if (!callout) return { type: "quote", source };
+  const [, kind, sign, title = ""] = callout;
+  const body = rest.join("\n");
+  if (!sign) return { type: "quote", source: title.trim() ? [title, ...rest].join("\n") : body };
+  const name = kind[0].toUpperCase() + kind.slice(1).toLowerCase();
+  return { type: "fold", title: renderInline(title.trim() || name), source: body, open: sign === "+" };
+}
+
 /** Text split into runs of quoted lines, with their markers taken off, and the lines
  *  between them. */
 export function splitQuotes(text: string): { quote: boolean; text: string }[] {
@@ -312,7 +333,12 @@ export function highlight(source: string, language: string): string {
 export function oneLine(source: string): string {
   return splitFences(source)
     .map((part) => {
-      if ("text" in part) return part.text.split("\n").map((line) => line.replace(/^(?: {0,3}> ?)+/, "")).join("\n");
+      if ("text" in part) {
+        return part.text
+          .split("\n")
+          .map((line) => line.replace(/^(?: {0,3}> ?)+/, "").replace(/^\[![\w-]+\][+-]?(?=\s|$)/, ""))
+          .join("\n");
+      }
       const code = part.code.replace(/\s+/g, " ").trim();
       if (!code) return "";
       // A code span's backticks must outnumber any run inside it.
@@ -334,7 +360,7 @@ export function parseBlocks(source: string, cardPath: string): Block[] {
     } else {
       for (const run of splitQuotes(part.text)) {
         if (!run.quote) parseMedia(run.text, cardPath, blocks);
-        else if (run.text.trim()) blocks.push({ type: "quote", source: run.text });
+        else if (run.text.trim()) blocks.push(quoteBlock(run.text));
       }
     }
   }
@@ -374,16 +400,19 @@ function parseMedia(source: string, cardPath: string, blocks: Block[]) {
   addText(source.slice(rest));
 }
 
-/** Every block in `source`, with those inside quotes in place of the quotes. */
-function allBlocks(source: string, cardPath: string): Block[] {
-  return parseBlocks(source, cardPath).flatMap((block) =>
-    block.type === "quote" ? allBlocks(block.source, cardPath) : [block],
-  );
+/** Every block in `source`, with those inside quotes and folds in place of them. With
+ *  `closed`, folds that start closed are left out. */
+function allBlocks(source: string, cardPath: string, closed = true): Block[] {
+  return parseBlocks(source, cardPath).flatMap((block) => {
+    if (block.type === "quote") return allBlocks(block.source, cardPath, closed);
+    if (block.type === "fold") return closed || block.open ? allBlocks(block.source, cardPath, closed) : [];
+    return [block];
+  });
 }
 
-/** Every sound linked in `source`, in order. */
+/** Every sound linked in `source`, in order, leaving out those in closed folds. */
 export function soundSources(source: string, cardPath: string): string[] {
-  return allBlocks(source, cardPath).flatMap((block) =>
+  return allBlocks(source, cardPath, false).flatMap((block) =>
     block.type === "sounds" ? block.sounds.flatMap((s) => (s.src ? [s.src] : [])) : [],
   );
 }

@@ -78,6 +78,12 @@
       <blockquote class="quote">
         <Markdown source={block.source} {cardPath} {emphasis} {inlineSounds} {gap} />
       </blockquote>
+    {:else if block.type === "fold"}
+      <details class="quote fold" open={block.open}>
+        <!-- Escaped when rendered, like text. -->
+        <summary>{@html html(block.title)}</summary>
+        <Markdown source={block.source} {cardPath} {emphasis} {inlineSounds} {gap} />
+      </details>
     {:else if block.type === "image"}
       <CardImage src={block.src} alt={block.alt} path={block.path} />
     {:else}
@@ -179,6 +185,42 @@
     padding-left: 0.75em;
     border-left: 3px solid var(--tertiary-label);
     color: var(--secondary-label);
+  }
+
+  .fold > summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .fold > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  /* A chevron that turns as the fold opens. */
+  .fold > summary::before {
+    content: "";
+    display: inline-block;
+    width: 0.4em;
+    height: 0.4em;
+    margin: 0 0.45em 0.12em 0.05em;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 0.15s ease;
+  }
+
+  .fold[open] > summary::before {
+    transform: rotate(45deg);
+  }
+
+  .fold[open] > summary {
+    margin-bottom: 16px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fold > summary::before {
+      transition: none;
+    }
   }
 
   .emphasis :global(strong) {

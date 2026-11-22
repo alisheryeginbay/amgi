@@ -20,6 +20,9 @@
 //! lines and lines starting `Q:` included. Brackets in code are literal; a deletion
 //! there is written `{{answer}}` or `{{answer|hint}}`.
 //!
+//! A quote may start with a callout, `> [!note]- Title`, whose `[!note]` is literal; the
+//! app folds the quote under its title, open to start with when written `+`.
+//!
 //! A gap written `[=answer]` or `[=answer|hint]` is typed in before it shows. In an
 //! `A:` line the same marks the part of the answer to type; the rest shows once it's
 //! answered, and other brackets there stay literal. The `=` doesn't count toward a
@@ -1038,6 +1041,16 @@ fn segments(text: &str, typed_only: bool) -> Result<Vec<Segment<'_>>, &'static s
                 continue;
             }
         }
+        // A callout's `[!note]` is literal.
+        if span.is_none()
+            && !fence.inside()
+            && open.is_none()
+            && (i == 0 || text[..i].ends_with('\n'))
+            && let Some(len) = callout_len(&text[i..])
+        {
+            skip_to = i + len;
+            continue;
+        }
         let in_code = span.is_some() || fence.inside();
         let rest = &text[i..];
         match c {
@@ -1101,6 +1114,30 @@ fn segments(text: &str, typed_only: bool) -> Result<Vec<Segment<'_>>, &'static s
             Ok(segs)
         }
     }
+}
+
+/// Byte length of a callout's start at the start of the line `s`, up to and including
+/// its marker: quote markers, then `[!type]` and an optional `+` or `-`, as in
+/// `> [!note]- Title`. Kept in step with `CALLOUT` in `web/src/lib/markdown.ts`.
+fn callout_len(s: &str) -> Option<usize> {
+    let mut rest = s;
+    let mut quoted = false;
+    loop {
+        let spaces = rest.len() - rest.trim_start_matches(' ').len();
+        match rest[spaces..].strip_prefix('>') {
+            Some(after) if spaces <= 3 => {
+                rest = after.strip_prefix(' ').unwrap_or(after);
+                quoted = true;
+            }
+            _ => break,
+        }
+    }
+    let name = rest.strip_prefix("[!")?;
+    let name_len = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))?;
+    let after = name[name_len..].strip_prefix(']')?;
+    let after = after.strip_prefix(['+', '-']).unwrap_or(after);
+    let ends = after.is_empty() || after.starts_with([' ', '\t', '\n']);
+    (quoted && name_len > 0 && ends).then(|| s.len() - after.len())
 }
 
 /// Byte length of `$…$` or `$$…$$` math at the start of `s`. As in Pandoc, a single `$`
@@ -1340,6 +1377,19 @@ mod tests {
         assert_eq!(r.cards[0].front, r"\[1\] `v[0]` is **[\[i\]]** and `m[k]`.");
         assert_eq!(r.cards[0].back, r"\[1\] `v[0]` is **first** and `m[k]`.");
         assert_eq!(r.cards[1].front, r"\[1\] `v[0]` is first and **[…]**.");
+    }
+
+    #[test]
+    fn callout_markers_are_not_deletions() {
+        let r = parse("C: Water boils at [100 °C].\n> [!note]- At sea level\n> Lower [up high].");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.cards.len(), 2);
+        assert_eq!(r.cards[0].front, "Water boils at **[…]**.\n> [!note]- At sea level\n> Lower up high.");
+        assert_eq!(callout_len("> [!tip]+ Title"), Some(9));
+        assert_eq!(callout_len("> > [!note]"), Some(11));
+        assert_eq!(callout_len("[!note]"), None);
+        assert_eq!(callout_len("> [!note]x"), None);
+        assert_eq!(callout_len("> [!] x"), None);
     }
 
     #[test]

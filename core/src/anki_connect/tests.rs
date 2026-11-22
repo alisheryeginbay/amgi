@@ -276,3 +276,20 @@ fn yomitan_images() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn yomitan_details_fold() {
+    let (dir, c) = collection(&[]);
+    let r = Recorder::default();
+    let back = "<div>a pet</div><details><summary>Other meanings</summary><ul><li>to follow</li></ul></details>";
+    let added = call(&c, &r, json!({ "action": "addNote", "version": 6, "params": { "note": {
+        "deckName": "Animals", "modelName": "Basic", "fields": { "Front": "dog", "Back": back } } } }));
+    assert!(added["result"].is_i64(), "{added}");
+    let file = fs::read_to_string(dir.join("cards/Animals.md")).unwrap();
+    assert_eq!(
+        file,
+        "Q: dog\nA: a pet\n> [!note]- Other meanings\n> - to follow\n"
+    );
+    assert_eq!(crate::parser::parse(&file).cards[0].back, "a pet\n> [!note]- Other meanings\n> - to follow");
+    fs::remove_dir_all(dir).unwrap();
+}

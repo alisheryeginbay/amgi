@@ -109,4 +109,26 @@ test("reads code and media inside a quote", () => {
 
 test("leaves out quote markers on one line", () => {
   assert.equal(oneLine("> Quoted\n>> twice"), "Quoted twice");
+  assert.equal(oneLine("> [!note]- Why\n> Because"), "Why Because");
+});
+
+test("folds a quote that starts `[!type]-` or `[!type]+` under its first line", () => {
+  assert.deepEqual(parseBlocks("> [!note]- Why **this**?\n> Because.", "deck.md")[0], {
+    type: "fold",
+    title: "Why <strong>this</strong>?",
+    source: "Because.",
+    open: false,
+  });
+  // Without a title, the type names it.
+  assert.deepEqual(parseBlocks("> [!tip]+\n> More", "deck.md")[0], { type: "fold", title: "Tip", source: "More", open: true });
+  // A callout that doesn't fold is a quote without the marker.
+  assert.deepEqual(parseBlocks("> [!note] Heads up\n> Text", "deck.md")[0], { type: "quote", source: "Heads up\nText" });
+  assert.deepEqual(parseBlocks("> [!note]\n> Text", "deck.md")[0], { type: "quote", source: "Text" });
+  assert.deepEqual(parseBlocks("> [!note]x", "deck.md")[0], { type: "quote", source: "[!note]x" });
+});
+
+test("plays no sounds from a closed fold", () => {
+  assert.deepEqual(soundSources("> [!note]-\n> ![](a.mp3)", "deck.md"), []);
+  assert.deepEqual(soundSources("> [!note]+\n> ![](a.mp3)", "deck.md"), ["amgi://collection/a.mp3"]);
+  assert.deepEqual(imageSources("> [!note]-\n> ![](a.png)", "deck.md"), ["amgi://collection/a.png"]);
 });

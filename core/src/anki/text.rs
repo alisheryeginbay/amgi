@@ -140,15 +140,24 @@ pub struct Media {
 const SOUND_TAG: &str = "amgi-sound";
 /// Stands in for MathJax `\(…\)` and `\[…\]` between finding math and reading tags.
 const MATH_TAG: &str = "amgi-math";
+/// Open and close a quote, each on a line of its own until `tidy` turns them into `>`
+/// at the start of the lines between.
+const QUOTE_OPEN: char = '\u{E011}';
+const QUOTE_CLOSE: char = '\u{E012}';
 
 /// Convert Anki field HTML to inline Markdown on as few lines as needed. Text is
 /// escaped so it renders literally, including `[` and `]` (cloze markup in amgi).
+/// `<blockquote>` becomes a quote and `<details>` a folded one, `> [!note]- Summary`.
 /// Cloze markers `{{c1::…}}` pass through unchanged. Images and sounds link into the
 /// media folder, both as `![](path)`; the app tells them apart by extension.
 pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
     let html = mark_math(&mark_sounds(html));
     let mut out = String::new();
     let mut in_code = false;
+    // Open `<details>` and `<blockquote>` elements.
+    let mut quotes = 0;
+    // Where a `<details>`'s summary would go, until something else comes first.
+    let mut summary_at: Option<usize> = None;
     // Raw-text elements whose content is never shown.
     let mut skip_until: Option<&str> = None;
     let mut rest = html.as_str();
@@ -202,6 +211,31 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
             "span" if !closing && attribute(tag, "class").is_some_and(|c| c.split_whitespace().any(|c| c == "gloss-image-link-text")) => {
                 skip_until = Some("span")
             }
+            "details" | "blockquote" if !closing => {
+                quotes += 1;
+                out.push('\n');
+                out.push(QUOTE_OPEN);
+                if name == "details" {
+                    out.push_str(if has_attribute(tag, "open") { "[!note]+" } else { "[!note]-" });
+                    summary_at = Some(out.len());
+                }
+                out.push('\n');
+            }
+            "details" | "blockquote" if quotes > 0 => {
+                quotes -= 1;
+                out.push('\n');
+                out.push(QUOTE_CLOSE);
+                out.push('\n');
+            }
+            // The first thing in a `<details>` names it; a summary anywhere else is a line.
+            "summary" if !closing => match summary_at.take() {
+                Some(at) if out[at..].trim().is_empty() => {
+                    out.truncate(at);
+                    out.push(' ');
+                }
+                _ => out.push('\n'),
+            },
+            "summary" => out.push('\n'),
             "rt" => out.push(if closing { '）' } else { '（' }),
             "br" | "hr" => out.push('\n'),
             "div" | "p" | "tr" | "ul" | "ol" | "table" | "blockquote" | "h1" | "h2" | "h3"
@@ -237,6 +271,15 @@ pub fn html_to_markdown(html: &str, media: &mut Media) -> String {
         }
     }
     tidy(&out)
+}
+
+/// Whether an HTML tag has the attribute `name`, with a value or without, as `open` in
+/// `<details open>`.
+fn has_attribute(tag: &str, name: &str) -> bool {
+    tag.split(|c: char| c.is_whitespace() || c == '/').skip(1).any(|part| {
+        let key = part.split('=').next().unwrap_or_default();
+        key.eq_ignore_ascii_case(name)
+    })
 }
 
 /// Value of an HTML attribute, quoted or not, with entities decoded.
@@ -393,19 +436,33 @@ fn needs_escape(c: char, before: Option<&char>, after: Option<&char>) -> bool {
     }
 }
 
-/// Trim lines, drop blank ones (a blank line ends an amgi card) and escape lines
-/// that would otherwise start a new card or read as tags.
+/// Trim lines, drop blank ones (a blank line ends an amgi card), escape lines that
+/// would otherwise start a new card, a quote or read as tags, and start the lines
+/// inside quotes with `>`.
 fn tidy(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| match l.get(..2) {
+    let mut depth = 0usize;
+    let mut lines = Vec::new();
+    for line in s.lines() {
+        let mut text = String::new();
+        for c in line.chars() {
+            match c {
+                QUOTE_OPEN => depth += 1,
+                QUOTE_CLOSE => depth = depth.saturating_sub(1),
+                c => text.push(c),
+            }
+        }
+        let l = text.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let l = match l.get(..2) {
             Some("Q:" | "A:" | "C:") => format!("{}\\{}", &l[..1], &l[1..]),
-            _ if crate::parser::tag_line(l).is_some() => format!("\\{l}"),
+            _ if l.starts_with('>') || crate::parser::tag_line(l).is_some() => format!("\\{l}"),
             _ => l.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        };
+        lines.push(if depth == 0 { l } else { format!("{} {l}", ">".repeat(depth)) });
+    }
+    lines.join("\n")
 }
 
 fn decode_entities(s: &str) -> String {
@@ -622,6 +679,27 @@ mod tests {
         // Ruby readings follow their text.
         assert_eq!(md("<ruby>日本<rt>にほん</rt></ruby>語"), "日本（にほん）語");
         assert_eq!(md("<ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby>"), "漢（かん）");
+    }
+
+    #[test]
+    fn details_fold_and_blockquotes_quote() {
+        assert_eq!(
+            md("dog<details><summary>Notes</summary>Some <b>text</b><ul><li>one</li></ul></details>after"),
+            "dog\n> [!note]- Notes\n> Some **text**\n> - one\nafter"
+        );
+        assert_eq!(md("<details open> <summary>A</summary>x</details>"), "> [!note]+ A\n> x");
+        // Without a summary first, the fold has no title; one later is a line.
+        assert_eq!(md("<details>x<summary>A</summary>y</details>"), "> [!note]-\n> x\n> A\n> y");
+        assert_eq!(
+            md("<blockquote>a<details><summary>B</summary>c</details></blockquote>"),
+            "> a\n>> [!note]- B\n>> c"
+        );
+        // Stray closing tags are ignored, and text starting `>` stays text.
+        assert_eq!(md("a</details></blockquote>b"), "a\nb");
+        assert_eq!(md("&gt; not a quote"), "\\> not a quote");
+        assert!(super::has_attribute("details open", "open"));
+        assert!(super::has_attribute("details class=x OPEN=\"\"", "open"));
+        assert!(!super::has_attribute("details class=opened", "open"));
     }
 
     #[test]
