@@ -45,11 +45,11 @@ pub(crate) fn run(root: &Path, types: &parser::NoteTypes, write: bool) -> std::i
 }
 
 /// Whether the deck file at `path` makes the same cards from `before` as from `after`:
-/// the same ids, sides and tags, in the same order.
+/// the same ids, sides, tags and metadata, in the same order.
 fn same_cards(before: &str, after: &str, types: &parser::NoteTypes, path: &str) -> bool {
     let cards = |text: &str| {
         let parsed = parser::parse_deck(text, types, path);
-        parsed.cards.into_iter().map(|c| (c.id, c.front, c.back, c.tags)).collect::<Vec<_>>()
+        parsed.cards.into_iter().map(|c| (c.id, c.front, c.back, c.tags, c.meta)).collect::<Vec<_>>()
     };
     cards(before) == cards(after)
 }
@@ -89,10 +89,11 @@ pub(crate) fn format(text: &str) -> String {
 }
 
 /// The tags on line `i` of `lines` if it's one of the tag lines that end a card: lines
-/// of only `#tag` words, followed by a blank line, the end of the file or the next card.
+/// of only `#tag` words, followed by a blank line, the end of the file or the next card,
+/// with only tag and metadata lines between.
 pub(crate) fn ends_card_tags(lines: &[&str], i: usize) -> Option<Vec<String>> {
     let tags = parser::tag_line(lines[i])?;
-    let next = lines[i + 1..].iter().find(|l| parser::tag_line(l).is_none());
+    let next = lines[i + 1..].iter().find(|l| !parser::closing_line(l));
     let ends = match next {
         None => true,
         Some(l) => {

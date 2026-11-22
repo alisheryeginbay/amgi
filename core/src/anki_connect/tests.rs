@@ -21,6 +21,9 @@ impl AnkiConnectDelegate for Recorder {
     }
 }
 
+/// When cards in tests are added: `<!-- added: 2026-11-13T16:41:12Z -->`.
+const ADDED_AT: i64 = 1_794_588_072;
+
 fn collection(files: &[(&str, &str)]) -> (PathBuf, Arc<CardCollection>) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -33,6 +36,7 @@ fn collection(files: &[(&str, &str)]) -> (PathBuf, Arc<CardCollection>) {
         fs::write(path, body).unwrap();
     }
     let c = CardCollection::open(dir.to_string_lossy().into_owned()).unwrap();
+    c.set_clock(ADDED_AT);
     (dir, c)
 }
 
@@ -79,8 +83,10 @@ fn yomitan_flow() {
     assert_eq!(*r.changes.lock().unwrap(), 1);
     assert_eq!(
         fs::read_to_string(dir.join("cards/lang/ja.md")).unwrap(),
-        "+++\nname = \"Japanese\"\n+++\n\n@Vocab\nWord: 日本\nReading: 日本（にほん）\nMeaning: - Japan\n- a **country**\nAudio: ![](@/media/nihon.mp3)\n#yomitan\n"
+        "+++\nname = \"Japanese\"\n+++\n\n@Vocab\nWord: 日本\nReading: 日本（にほん）\nMeaning: - Japan\n- a **country**\nAudio: ![](@/media/nihon.mp3)\n#yomitan\n<!-- added: 2026-11-13T16:41:12Z -->\n"
     );
+    // As in Anki, the id is when it was added, in milliseconds.
+    assert_eq!(id, json!(ADDED_AT * 1000));
 
     // Yomitan's duplicate search, alone and as it batches several.
     assert_eq!(v2("findNotes", json!({ "query": "\"deck:lang::ja\" \"word:日本\"" })), json!([id]));
@@ -143,7 +149,7 @@ fn basic_and_cloze() {
     assert!(cloze["result"].is_i64(), "{cloze}");
     assert_eq!(
         fs::read_to_string(dir.join("cards/Geography.md")).unwrap(),
-        "Q: Capital of France?\nA: Paris![](@/media/map.png)\n\nC: The capital of [Italy] is [Rome|city].\n"
+        "Q: Capital of France?\nA: Paris![](@/media/map.png)\n<!-- added: 2026-11-13T16:41:12Z -->\n\nC: The capital of [Italy] is [Rome|city].\n<!-- added: 2026-11-13T16:41:12Z -->\n"
     );
     assert_eq!(
         add("Cloze", json!({ "Text": "x", "Back Extra": "y" })),
@@ -223,7 +229,7 @@ fn errors_and_versions() {
     let r = Recorder::default();
     assert_eq!(call(&c, &r, json!({ "action": "version", "version": 6 })), json!({ "result": 6, "error": null }));
     assert_eq!(call(&c, &r, json!({ "action": "nope", "version": 6 })), json!({ "result": null, "error": "unsupported action" }));
-    assert_eq!(call(&c, &r, json!({ "action": "findNotes", "params": { "query": "added:1" } }))["error"], "amgi can't search added:");
+    assert_eq!(call(&c, &r, json!({ "action": "findNotes", "params": { "query": "rated:1" } }))["error"], "amgi can't search rated:");
     assert_eq!(
         call(&c, &r, json!({ "action": "storeMediaFile", "params": { "filename": "../x", "data": "" } }))["error"],
         "invalid media file name: ../x"
@@ -272,7 +278,7 @@ fn yomitan_images() {
     assert!(added["result"].is_i64(), "{added}");
     assert_eq!(
         fs::read_to_string(dir.join("cards/Animals.md")).unwrap(),
-        "Q: dog\nA: a dog ![](@/media/yomitan_dictionary_media_1.png)\n![](@/media/yomitan_screenshot_1.png)\n"
+        "Q: dog\nA: a dog ![](@/media/yomitan_dictionary_media_1.png)\n![](@/media/yomitan_screenshot_1.png)\n<!-- added: 2026-11-13T16:41:12Z -->\n"
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -288,8 +294,52 @@ fn yomitan_details_fold() {
     let file = fs::read_to_string(dir.join("cards/Animals.md")).unwrap();
     assert_eq!(
         file,
-        "Q: dog\nA: a pet\n> [!note]- Other meanings\n> - to follow\n"
+        "Q: dog\nA: a pet\n> [!note]- Other meanings\n> - to follow\n<!-- added: 2026-11-13T16:41:12Z -->\n"
     );
     assert_eq!(crate::parser::parse(&file).cards[0].back, "a pet\n> [!note]- Other meanings\n> - to follow");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// asbplayer's "update last card": it finds the notes added today, takes the largest
+/// id as the newest, and adds its screenshot to that note.
+#[test]
+fn asbplayer_updates_the_last_card() {
+    const SENTENCE: &str = "fields = [\"Word\", \"Meaning\", \"Picture\"]\ncards = [\"Word -> Meaning, Picture\"]\n";
+    let (dir, c) = collection(&[
+        ("note-types/Sentence.toml", SENTENCE),
+        ("cards/Words.md", "@Sentence\nWord: hand\nMeaning: written in an editor\n"),
+    ]);
+    let r = Recorder::default();
+    let v6 = |action: &str, params: Value| call(&c, &r, json!({ "action": action, "params": params, "version": 6 }))["result"].clone();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let add = |word: &str| {
+        v6("addNote", json!({ "note": { "deckName": "Words", "modelName": "Sentence", "fields": { "Word": word, "Meaning": "m" } } }))
+    };
+    c.set_clock(now);
+    let first = add("river");
+    c.set_clock(now + 60);
+    let last = add("bridge");
+
+    let mut found: Vec<i64> = serde_json::from_value(v6("findNotes", json!({ "query": "added:1" }))).unwrap();
+    found.sort();
+    assert_eq!(found, [first.as_i64().unwrap(), last.as_i64().unwrap()]);
+    let id = found[found.len() - 1];
+
+    assert_eq!(v6("storeMediaFile", json!({ "filename": "shot.jpeg", "data": "anBn", "deleteExisting": false })), json!("shot.jpeg"));
+    assert_eq!(v6("notesInfo", json!({ "notes": [id] }))[0]["fields"]["Word"]["value"], "bridge");
+    let update = json!({ "note": {
+        "id": id, "deckName": "Words", "modelName": "Sentence",
+        "fields": { "Picture": "<img src=\"shot.jpeg\">" }, "options": { "allowDuplicate": true },
+    } });
+    assert_eq!(call(&c, &r, json!({ "action": "updateNoteFields", "params": update, "version": 6 }))["error"], Value::Null);
+    assert_eq!(call(&c, &r, json!({ "action": "addTags", "params": { "notes": [id], "tags": "video" }, "version": 6 }))["error"], Value::Null);
+    assert_eq!(v6("guiBrowse", json!({ "query": format!("nid:{id}") })).as_array().map(Vec::len), Some(1));
+
+    let text = fs::read_to_string(dir.join("cards/Words.md")).unwrap();
+    let added = crate::meta::format_time(now + 60, 0);
+    assert!(text.ends_with(&format!("Word: bridge\nMeaning: m\nPicture: ![](@/media/shot.jpeg)\n#video\n<!-- added: {added} -->\n")), "{text}");
+    // The note keeps its id, and the one written by hand was never a candidate.
+    assert_eq!(v6("findNotes", json!({ "query": "word:bridge" })), json!([id]));
+    assert_eq!(v6("findNotes", json!({ "query": "added:1 word:hand" })), json!([]));
     fs::remove_dir_all(dir).unwrap();
 }

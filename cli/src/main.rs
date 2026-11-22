@@ -197,6 +197,8 @@ and accents. Words can also be filters:
   lapses>3  reviews<=5      compared by count: <, <=, >, >=, =
   due<1  due<7  due<0       due today; within 7 days; overdue. New cards have no due date
   interval>=7               next due 7+ days after its last review
+  added<1  added<7          added today; within the last 7 days, by the card's
+                            `<!-- added: … -->` line, which amgi writes on cards it adds
 
 Anything else, such as 12:30, is searched as text.";
 

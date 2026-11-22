@@ -8,6 +8,7 @@ A: Free Spaced Repetition Scheduler
 Q: Which three variables does the FSRS memory model track?
 A: Difficulty, Stability and Retrievability
 (the DSR model)
+<!-- added: 2026-11-13T20:41:12+05:00 -->
 
 C: FSRS schedules a card when its [retrievability] drops to the [desired retention|target].
 

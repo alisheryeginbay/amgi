@@ -142,10 +142,20 @@ impl Snapshot {
     fn entries(&self) -> Vec<Entry<'_>> {
         // Each note's id and how many of its cards came before.
         let mut notes: HashMap<(&str, u32), (i64, u32)> = HashMap::new();
+        let mut used = HashSet::new();
         self.cards
             .iter()
             .map(|card| {
-                let note = notes.entry((&card.path, card.line)).or_insert((number(&card.id), 0));
+                let note = notes.entry((&card.path, card.line)).or_insert_with(|| {
+                    // As in Anki, a note's id is when it was added, in milliseconds, so
+                    // the newest has the largest; notes added in the same second take
+                    // the next free one. Without an `added` time, it comes from the text.
+                    let mut id = added(card).map_or_else(|| number(&card.id), |t| t * 1000);
+                    while !used.insert(id) {
+                        id += 1;
+                    }
+                    (id, 0)
+                });
                 let (note_id, ord) = *note;
                 note.1 += 1;
                 let (model, fields): (String, Vec<(String, String)>) = match &card.note_type {
@@ -209,6 +219,11 @@ enum Model {
     NoteType,
     Basic,
     Cloze,
+}
+
+/// When the card was added, in Unix seconds, if its metadata says.
+fn added(card: &CardSummary) -> Option<i64> {
+    card.meta.get(crate::meta::ADDED).and_then(|t| crate::meta::parse_time(t))
 }
 
 /// A card or note id as a number: its top 53 bits, which a JavaScript number holds.
@@ -499,7 +514,9 @@ impl Api<'_> {
         };
         let ids = added.map_err(|e| e.to_string())?;
         self.changed = true;
-        Ok(ids.first().map_or(0, |id| number(id)))
+        let snapshot = self.snapshot();
+        let entries = snapshot.entries();
+        Ok(ids.first().and_then(|id| entries.iter().find(|e| &e.card.id == id)).map_or(0, |e| e.note_id))
     }
 
     /// Turn an AnkiConnect note into an amgi one. Media attached to it is only saved

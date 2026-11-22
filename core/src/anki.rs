@@ -676,7 +676,7 @@ impl Package {
                     }
                     let numbers: BTreeSet<u32> = group.iter().map(|c| c.ord + 1).collect();
                     let Some((block, ids)) = cloze_block(notetype, &fields, &numbers, &mut out.media, &self.deck_file(first.deck)) else { continue };
-                    let block = with_tags(&block, &note_tags(&note.tags, is_suspended));
+                    let block = with_tags(&block, &note_tags(&note.tags, is_suspended), note.id);
                     self.add_histories(group, |ord| ids_for_cloze(&ids, ord), &mut out);
                     out.cards += ids.len() as u32;
                     if is_suspended {
@@ -697,7 +697,7 @@ impl Package {
                     fields.insert("Card", name);
                     fields.insert("Deck", &deck);
                     let Some((block, id)) = basic_block(qfmt, afmt, &fields, &mut out.media, &self.deck_file(card.deck)) else { continue };
-                    let block = with_tags(&block, &note_tags(&note.tags, card.suspended));
+                    let block = with_tags(&block, &note_tags(&note.tags, card.suspended), note.id);
                     self.add_histories(&[card], |_| vec![id.clone()], &mut out);
                     out.cards += 1;
                     out.suspended_cards += u32::from(card.suspended);
@@ -750,7 +750,7 @@ impl Package {
                 writeln!(block, "{line}").unwrap();
             }
         }
-        let block = with_tags(block.trim_end(), &note_tags(&note.tags, suspended));
+        let block = with_tags(block.trim_end(), &note_tags(&note.tags, suspended), note.id);
 
         let filled = |f: &usize| values.get(*f).is_some_and(|v| !v.is_empty());
         let made: Vec<u32> = (0..layout.rules.len() as u32)
@@ -1008,15 +1008,23 @@ fn note_tags(tags: &str, suspended: bool) -> String {
     if suspended && !has { format!("{tags} {}", parser::SUSPENDED_TAG) } else { tags.to_string() }
 }
 
-/// Add Anki's space-separated note tags as a `#tag` line at the end of the card,
-/// before any note that follows it.
-fn with_tags(block: &str, tags: &str) -> String {
+/// Add Anki's space-separated note tags as a `#tag` line at the end of the card, then
+/// when the note was added, from its id, in milliseconds; before any note that follows.
+fn with_tags(block: &str, tags: &str, note_id: i64) -> String {
     // A tag holding `#` would not read back as a tag.
-    let line: Vec<String> = tags.split_whitespace().filter(|t| !t.contains('#')).map(|t| format!("#{t}")).collect();
-    if line.is_empty() {
+    let tags: Vec<String> = tags.split_whitespace().filter(|t| !t.contains('#')).map(|t| format!("#{t}")).collect();
+    let mut lines = Vec::new();
+    if !tags.is_empty() {
+        lines.push(tags.join(" "));
+    }
+    // Ids made by hand, such as 1, are no time.
+    if note_id >= 1_000_000_000_000 {
+        lines.push(crate::meta::write(crate::meta::ADDED, &crate::meta::format_time(note_id.div_euclid(1000), 0)));
+    }
+    if lines.is_empty() {
         return block.to_string();
     }
-    let line = line.join(" ");
+    let line = lines.join("\n");
     match block.split_once("\n\n") {
         Some((card, note)) => format!("{card}\n{line}\n\n{note}"),
         None => format!("{block}\n{line}"),
@@ -1226,6 +1234,14 @@ pub(crate) mod tests {
         conn.execute("INSERT INTO col VALUES (1699920000, '{}', ?1, ?2)", [r#"{"20": {"name": "Spanish"}}"#, models]).unwrap();
         conn.execute_batch(&format!("INSERT INTO notes VALUES {notes}; INSERT INTO cards VALUES {cards}; {revlog}")).unwrap();
         conn
+    }
+
+    #[test]
+    fn tags_and_added_close_the_card() {
+        let added = "<!-- added: 2026-11-13T16:41:12Z -->";
+        assert_eq!(with_tags("Q: a\nA: b", "x y", 1_794_588_072_123), format!("Q: a\nA: b\n#x #y\n{added}"));
+        assert_eq!(with_tags("Q: a\nA: b\n\nA note", "", 1_794_588_072_000), format!("Q: a\nA: b\n{added}\n\nA note"));
+        assert_eq!(with_tags("Q: a\nA: b", "", 200), "Q: a\nA: b");
     }
 
     #[test]

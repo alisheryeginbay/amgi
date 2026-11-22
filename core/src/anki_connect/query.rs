@@ -1,7 +1,7 @@
 //! Anki's search syntax, as far as AnkiConnect clients use it: words, `field:value`,
-//! `deck:`, `note:`, `tag:`, `nid:`, `cid:`, `is:` and `flag:`, combined with `or`,
-//! `-` and brackets. Searches amgi can't answer, such as `added:1`, are errors rather
-//! than quietly matching nothing.
+//! `deck:`, `note:`, `tag:`, `nid:`, `cid:`, `is:`, `flag:` and `added:`, combined with
+//! `or`, `-` and brackets. Searches amgi can't answer, such as `rated:1`, are errors
+//! rather than quietly matching nothing.
 
 use super::Entry;
 use crate::search::fold;
@@ -30,6 +30,8 @@ pub enum Term {
     Is(State),
     /// amgi has no flags, so only `flag:0` matches.
     Flag(u32),
+    /// Added in the last this many study days, today included, by its `added` time.
+    Added(i64),
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +93,7 @@ impl Term {
                 State::Suspended => card.suspended,
             },
             Term::Flag(flag) => *flag == 0,
+            Term::Added(days) => super::added(card).is_some_and(|t| t >= day_start - (days - 1) * crate::DAY_SECS),
         }
     }
 }
@@ -217,7 +220,7 @@ fn parse_unary(tokens: &[Token], at: &mut usize) -> Result<Node, String> {
 
 /// Searches Anki has that amgi can't answer.
 const UNSUPPORTED: &[&str] = &[
-    "added", "rated", "edited", "introduced", "prop", "dupe", "resched", "re", "nc", "w", "card", "mid", "preset",
+    "rated", "edited", "introduced", "prop", "dupe", "resched", "re", "nc", "w", "card", "mid", "preset",
 ];
 
 fn term(word: &str) -> Result<Term, String> {
@@ -238,6 +241,7 @@ fn term(word: &str) -> Result<Term, String> {
         "nid" => Term::NoteIds(ids(value)?),
         "cid" => Term::CardIds(ids(value)?),
         "flag" => Term::Flag(value.parse().map_err(|_| format!("invalid flag in search: {value}"))?),
+        "added" => Term::Added(value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("invalid days in search: added:{value}"))?),
         "is" => Term::Is(match value.to_lowercase().as_str() {
             "new" => State::New,
             "learn" => State::Learning,
@@ -346,7 +350,9 @@ mod tests {
         assert_eq!(parsed(r#"nid:1,2 ((a) or (b)) -tag:x"#), Ok(true));
         assert_eq!(parsed("(a"), Err("unbalanced brackets in search".into()));
         assert_eq!(parsed("a)"), Err("unbalanced brackets in search".into()));
-        assert_eq!(parsed("added:1"), Err("amgi can't search added:".into()));
+        assert_eq!(parsed("added:1"), Ok(true));
+        assert_eq!(parsed("added:0"), Err("invalid days in search: added:0".into()));
+        assert_eq!(parsed("rated:1"), Err("amgi can't search rated:".into()));
         assert_eq!(parsed("nid:x"), Err("invalid id in search: x".into()));
         assert!(matches!(term(r#"word:a b"#), Ok(Term::Field { .. })));
         assert!(matches!(term(r"a\:b"), Ok(Term::Text(_))));

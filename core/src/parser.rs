@@ -28,7 +28,9 @@
 //! answered, and other brackets there stay literal. The `=` doesn't count toward a
 //! card's id, so a gap made typed keeps its history.
 //!
-//! A card's last lines may hold tags: `#korean #verbs`. A file may start with TOML
+//! A card's last lines may hold tags, `#korean #verbs`, and metadata, one
+//! `<!-- key: value -->` per line, such as the `added` time amgi writes (see `meta`).
+//! Neither counts toward its id. A file may start with TOML
 //! front matter between `+++` lines, giving the deck a `name` and default `tags`.
 //!
 //! A note starts at a line `@Vocabulary` naming its note type, defined in
@@ -62,6 +64,8 @@ pub struct ParsedCard {
     pub line: u32,
     /// The deck's default tags, then the card's own, without `#`.
     pub tags: Vec<String>,
+    /// Its `<!-- key: value -->` lines, in order.
+    pub meta: Vec<(String, String)>,
     /// The note the card comes from, shared by its cards; `None` for `Q:` and `C:` cards.
     pub note: Option<Arc<Note>>,
     /// The answer to type, for a card of a `=>` rule.
@@ -548,15 +552,26 @@ pub fn tag_line(line: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Remove trailing tag lines from a field, keeping its first (marker) line.
-fn take_tags(lines: &mut Vec<String>) -> Vec<String> {
-    let mut tags = Vec::new();
+/// Whether a line is one of the lines that may close a card: tags or metadata.
+pub fn closing_line(line: &str) -> bool {
+    tag_line(line).is_some() || crate::meta::line(line).is_some()
+}
+
+/// Remove the tag and metadata lines closing a field, keeping its first (marker) line.
+fn take_closing(lines: &mut Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut tags, mut meta) = (Vec::new(), Vec::new());
     while lines.len() > 1 {
-        let Some(line_tags) = lines.last().and_then(|l| tag_line(l)) else { break };
+        let Some(last) = lines.last() else { break };
+        if let Some(line_tags) = tag_line(last) {
+            tags.splice(0..0, line_tags);
+        } else if let Some(pair) = crate::meta::line(last) {
+            meta.insert(0, pair);
+        } else {
+            break;
+        }
         lines.pop();
-        tags.splice(0..0, line_tags);
     }
-    tags
+    (tags, meta)
 }
 
 /// A new note of type `note_type` as Markdown ending in a newline, starting with its
@@ -564,8 +579,15 @@ fn take_tags(lines: &mut Vec<String>) -> Vec<String> {
 /// can't be written. `values`
 /// follow the note type's fields; empty ones are left out. Blank lines outside code
 /// blocks are dropped, and lines that would start a field, a card, a note or a tag
-/// line are escaped.
-pub fn write_note(note_type: &str, types: &NoteTypes, values: &[String], tags: &[String], path: &str) -> Result<(String, Vec<String>), String> {
+/// line are escaped. `meta` closes it, after the tags.
+pub fn write_note(
+    note_type: &str,
+    types: &NoteTypes,
+    values: &[String],
+    tags: &[String],
+    meta: &[(String, String)],
+    path: &str,
+) -> Result<(String, Vec<String>), String> {
     let Some(Some(t)) = types.types.get(note_type) else {
         return Err(format!("There's no note type “{note_type}”."));
     };
@@ -593,6 +615,9 @@ pub fn write_note(note_type: &str, types: &NoteTypes, values: &[String], tags: &
             writeln!(out, "{line}").unwrap();
         }
     }
+    if out.lines().last().is_some_and(|l| crate::meta::line(l).is_some()) {
+        return Err("The last field's last line would be read as metadata.".into());
+    }
     let mut own: Vec<String> = Vec::new();
     for tag in tags.iter().flat_map(|t| t.split_whitespace()).filter_map(clean_tag) {
         if !own.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
@@ -603,6 +628,7 @@ pub fn write_note(note_type: &str, types: &NoteTypes, values: &[String], tags: &
         let line: Vec<String> = own.iter().map(|t| format!("#{t}")).collect();
         writeln!(out, "{}", line.join(" ")).unwrap();
     }
+    write_meta(&mut out, meta)?;
     let parsed = parse_deck(&out, types, path);
     if let Some(warning) = parsed.warnings.iter().find(|w| !w.message.starts_with("note makes no cards")) {
         return Err(sentence(&warning.message));
@@ -630,8 +656,9 @@ pub(crate) fn escape_line(line: &mut String, t: &NoteType) {
 
 /// A new card as Markdown, ending in a newline, or why it can't be written. A basic
 /// card takes `front` and `back`; a cloze only `front`. Blank lines outside code blocks
-/// are dropped, as they would end the card. The result reads back as this one card.
-pub fn write_card(kind: CardKind, front: &str, back: &str, tags: &[String]) -> Result<String, String> {
+/// are dropped, as they would end the card. `meta` closes it, after the tags. The result
+/// reads back as this one card.
+pub fn write_card(kind: CardKind, front: &str, back: &str, tags: &[String], meta: &[(String, String)]) -> Result<String, String> {
     let mut out = String::new();
     match kind {
         CardKind::Basic => {
@@ -650,6 +677,7 @@ pub fn write_card(kind: CardKind, front: &str, back: &str, tags: &[String]) -> R
         let line: Vec<String> = own.iter().map(|t| format!("#{t}")).collect();
         writeln!(out, "{}", line.join(" ")).unwrap();
     }
+    write_meta(&mut out, meta)?;
 
     let parsed = parse(&out);
     if let Some(warning) = parsed.warnings.first() {
@@ -660,6 +688,18 @@ pub fn write_card(kind: CardKind, front: &str, back: &str, tags: &[String]) -> R
         Some(card) if card.tags != own => Err("Tags must be words without spaces.".into()),
         Some(_) => Ok(out),
     }
+}
+
+/// `meta` as metadata lines at the end of `out`.
+fn write_meta(out: &mut String, meta: &[(String, String)]) -> Result<(), String> {
+    for (key, value) in meta {
+        let line = crate::meta::write(key, value);
+        if crate::meta::line(&line).as_ref() != Some(&(key.clone(), value.clone())) {
+            return Err(format!("Metadata can't be written as `{key}: {value}`."));
+        }
+        writeln!(out, "{line}").unwrap();
+    }
+    Ok(())
 }
 
 /// One field's lines after its marker, such as `Q:`.
@@ -683,6 +723,9 @@ fn write_field(out: &mut String, marker_tag: &str, text: &str, name: &str) -> Re
     if lines.len() > 1 && !fence.inside() && lines.last().is_some_and(|l| tag_line(l).is_some()) {
         return Err(format!("The {name}'s last line would be read as tags."));
     }
+    if lines.len() > 1 && !fence.inside() && lines.last().is_some_and(|l| crate::meta::line(l).is_some()) {
+        return Err(format!("The {name}'s last line would be read as metadata."));
+    }
     writeln!(out, "{marker_tag} {}", first.trim_start()).unwrap();
     for line in &lines[1..] {
         writeln!(out, "{line}").unwrap();
@@ -698,7 +741,8 @@ fn sentence(message: &str) -> String {
 }
 
 /// The lines of the card or note starting at 0-based `start` in `lines`: where it ends
-/// (exclusive) and where its own tag lines start. `None` when no card starts there.
+/// (exclusive) and where its own tag and metadata lines start. `None` when no card
+/// starts there.
 fn card_span(lines: &[String], types: &NoteTypes, start: usize) -> Option<(usize, usize)> {
     let first = lines.get(start)?.trim_end();
     fn card_marker(l: &str) -> Option<&str> {
@@ -731,16 +775,16 @@ fn card_span(lines: &[String], types: &NoteTypes, start: usize) -> Option<(usize
         fence.step(content);
         end += 1;
     }
-    // Its own tag lines close it; the marker line never counts as one.
+    // Its own tag and metadata lines close it; the marker line never counts as one.
     let mut tags_start = end;
-    while tags_start > start + 1 && tag_line(&lines[tags_start - 1]).is_some() {
+    while tags_start > start + 1 && closing_line(&lines[tags_start - 1]) {
         tags_start -= 1;
     }
     Some((end, tags_start))
 }
 
 /// Replace the card or note starting at 1-based `line` with `block`, keeping its own
-/// tag lines after it, or remove it with the blank line that set it apart when `block`
+/// tag and metadata lines after it, or remove it with the blank line that set it apart when `block`
 /// is `None`. The rest of the file is kept byte for byte. `None` when no card starts there.
 pub fn replace_card(source: &str, types: &NoteTypes, line: u32, block: Option<&str>) -> Option<String> {
     let mut lines: Vec<String> = source.split_inclusive('\n').map(String::from).collect();
@@ -822,9 +866,15 @@ pub fn set_card_tag(source: &str, types: &NoteTypes, line: u32, tag: &str, prese
         (body.to_string(), l[body.len()..].to_string())
     };
     if present {
+        let last_tags = (tags_start..end).rev().find(|&i| tag_line(&lines[i]).is_some());
         let (body, newline) = split(&lines[end - 1]);
-        if tags_start < end {
-            lines[end - 1] = format!("{body} #{tag}{newline}");
+        if let Some(i) = last_tags {
+            let (body, newline) = split(&lines[i]);
+            lines[i] = format!("{body} #{tag}{newline}");
+        } else if tags_start < end {
+            // Only metadata: the tags go before it.
+            let (_, newline) = split(&lines[tags_start - 1]);
+            lines.insert(tags_start, format!("#{tag}{newline}"));
         } else if newline.is_empty() {
             // The card ends the file without a final newline.
             lines[end - 1] = format!("{body}\n");
@@ -834,6 +884,9 @@ pub fn set_card_tag(source: &str, types: &NoteTypes, line: u32, tag: &str, prese
         }
     } else {
         for i in (tags_start..end).rev() {
+            if tag_line(&lines[i]).is_none() {
+                continue;
+            }
             let (body, newline) = split(&lines[i]);
             let kept: Vec<&str> = body.split_whitespace().filter(|w| !w.strip_prefix('#').is_some_and(|t| t.eq_ignore_ascii_case(tag))).collect();
             if kept.is_empty() {
@@ -896,7 +949,8 @@ fn join(lines: &[String]) -> String {
 fn finish(pending: Option<Pending>, types: &NoteTypes, out: &mut ParseResult) {
     let Some(mut p) = pending else { return };
     let mut tags = out.deck_tags.clone();
-    for tag in take_tags(p.current()) {
+    let (own, meta) = take_closing(p.current());
+    for tag in own {
         if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
             tags.push(tag);
         }
@@ -924,13 +978,14 @@ fn finish(pending: Option<Pending>, types: &NoteTypes, out: &mut ParseResult) {
                 back,
                 line: p.line,
                 tags,
+                meta,
                 note: None,
                 typed,
                 old_id,
             });
         }
-        Field::Cloze => parse_cloze(&join(&p.cloze), p.line, tags, out),
-        Field::Note => note_cards(&p, types, tags, out),
+        Field::Cloze => parse_cloze(&join(&p.cloze), p.line, tags, meta, out),
+        Field::Note => note_cards(&p, types, tags, meta, out),
     }
 }
 
@@ -938,7 +993,7 @@ fn finish(pending: Option<Pending>, types: &NoteTypes, out: &mut ParseResult) {
 /// field the note fills. Each side is its filled fields in the rule's order, a blank
 /// line apart. A card's id is that of a `Q:` card with the same front, so it's the
 /// same whether its answer is typed or not.
-fn note_cards(p: &Pending, types: &NoteTypes, tags: Vec<String>, out: &mut ParseResult) {
+fn note_cards(p: &Pending, types: &NoteTypes, tags: Vec<String>, meta: Vec<(String, String)>, out: &mut ParseResult) {
     let Some(note_type) = p.note_type(types) else { return };
     let value = |field: usize| p.values.iter().find(|(f, _)| *f == field).map(|(_, lines)| join(lines)).filter(|v| !v.is_empty());
     let side = |fields: &[usize]| fields.iter().filter_map(|&f| value(f)).collect::<Vec<_>>().join("\n\n");
@@ -961,6 +1016,7 @@ fn note_cards(p: &Pending, types: &NoteTypes, tags: Vec<String>, out: &mut Parse
             back,
             line: p.line,
             tags: tags.clone(),
+            meta: meta.clone(),
             note: Some(note.clone()),
             typed: rule
                 .typed
@@ -1209,7 +1265,7 @@ pub fn image(s: &str) -> Option<(usize, &str, bool)> {
     }
 }
 
-fn parse_cloze(text: &str, line: u32, tags: Vec<String>, out: &mut ParseResult) {
+fn parse_cloze(text: &str, line: u32, tags: Vec<String>, meta: Vec<(String, String)>, out: &mut ParseResult) {
     let segs = match segments(text, false) {
         Ok(segs) => segs,
         Err(message) => {
@@ -1274,6 +1330,7 @@ fn parse_cloze(text: &str, line: u32, tags: Vec<String>, out: &mut ParseResult) 
             back,
             line,
             tags: tags.clone(),
+            meta: meta.clone(),
             note: None,
             typed,
             old_id,
@@ -1314,31 +1371,62 @@ mod tests {
     #[test]
     fn write_card_round_trips() {
         let tags = vec!["#verbs".to_string(), "motion verbs".to_string()];
-        let md = write_card(CardKind::Basic, "What is **2 + 2**?\n\n", "4\n\nbecause 2 + 2 = 4", &tags).unwrap();
-        assert_eq!(md, "Q: What is **2 + 2**?\nA: 4\nbecause 2 + 2 = 4\n#verbs #motion\n");
+        let meta = [("added".to_string(), "2026-11-13T20:41:12+05:00".to_string())];
+        let md = write_card(CardKind::Basic, "What is **2 + 2**?\n\n", "4\n\nbecause 2 + 2 = 4", &tags, &meta).unwrap();
+        assert_eq!(md, "Q: What is **2 + 2**?\nA: 4\nbecause 2 + 2 = 4\n#verbs #motion\n<!-- added: 2026-11-13T20:41:12+05:00 -->\n");
         let card = &parse(&md).cards[0];
         assert_eq!((card.front.as_str(), card.back.as_str()), ("What is **2 + 2**?", "4\nbecause 2 + 2 = 4"));
         assert_eq!(card.tags, ["verbs", "motion"]);
+        assert_eq!(card.meta, meta);
 
         // Blank lines stay inside code blocks.
-        let md = write_card(CardKind::Cloze, "Print it:\n```py\nx = 1\n\n{{print}}(x)\n```", "", &[]).unwrap();
+        let md = write_card(CardKind::Cloze, "Print it:\n```py\nx = 1\n\n{{print}}(x)\n```", "", &[], &[]).unwrap();
         assert!(md.contains("x = 1\n\n"));
         assert_eq!(parse(&md).cards.len(), 1);
 
-        let md = write_card(CardKind::Cloze, "The capital of [France] is [Paris].", "ignored", &[]).unwrap();
+        let md = write_card(CardKind::Cloze, "The capital of [France] is [Paris].", "ignored", &[], &[]).unwrap();
         assert_eq!(md, "C: The capital of [France] is [Paris].\n");
         assert_eq!(parse(&md).cards.len(), 2);
     }
 
     #[test]
     fn write_card_rejects() {
-        let err = |kind, front, back| write_card(kind, front, back, &[]).unwrap_err();
+        let err = |kind, front, back| write_card(kind, front, back, &[], &[]).unwrap_err();
         assert_eq!(err(CardKind::Basic, " \n", "x"), "The question is empty.");
         assert_eq!(err(CardKind::Basic, "x", ""), "The answer is empty.");
         assert!(err(CardKind::Cloze, "No gaps here.", "").starts_with("Cloze has no"));
         assert!(err(CardKind::Basic, "x\nQ: y", "z").contains("`Q:`"));
         assert!(err(CardKind::Basic, "x", "y\n#oops").contains("tags"));
         assert!(err(CardKind::Basic, "```\ncode", "y").contains("closing fence"));
+    }
+
+    #[test]
+    fn metadata_closes_a_card_without_changing_its_id() {
+        let plain = parse("Q: one\nA: 1\n#a\n").cards[0].clone();
+        let source = "Q: one\nA: 1\n#a\n<!-- added: 2026-11-13 -->\n<!-- source: video -->\n\nQ: two\nA: 2\n<!-- not metadata -->\n";
+        let r = parse(source);
+        let one = &r.cards[0];
+        assert_eq!((one.id.as_str(), one.back.as_str(), one.tags.clone()), (plain.id.as_str(), "1", vec!["a".to_string()]));
+        assert_eq!(one.meta, [("added".into(), "2026-11-13".into()), ("source".into(), "video".into())]);
+        // A comment that isn't `key: value` stays in the answer.
+        assert_eq!((r.cards[1].back.as_str(), r.cards[1].meta.len()), ("2\n<!-- not metadata -->", 0));
+
+        // Edits and tags keep it.
+        let types = NoteTypes::default();
+        let edited = replace_card(source, &types, 1, Some("Q: one\nA: uno\n")).unwrap();
+        assert!(edited.starts_with("Q: one\nA: uno\n#a\n<!-- added: 2026-11-13 -->\n<!-- source: video -->\n\n"));
+        let tagged = set_card_tag(source, &types, 1, "b", true).unwrap();
+        assert!(tagged.starts_with("Q: one\nA: 1\n#a #b\n<!-- added"));
+        let untagged = set_card_tag(&tagged, &types, 1, "a", false).unwrap();
+        let untagged = set_card_tag(&untagged, &types, 1, "b", false).unwrap();
+        assert!(untagged.starts_with("Q: one\nA: 1\n<!-- added: 2026-11-13 -->\n<!-- source: video -->\n\n"));
+        let retagged = set_card_tag(&untagged, &types, 1, "c", true).unwrap();
+        assert!(retagged.starts_with("Q: one\nA: 1\n#c\n<!-- added"));
+        assert_eq!(parse(&retagged).cards[0].meta.len(), 2);
+
+        // A field can't end in a line that would read as metadata.
+        let err = write_card(CardKind::Basic, "q", "a\n<!-- added: x -->", &[], &[]).unwrap_err();
+        assert!(err.contains("metadata"), "{err}");
     }
 
     #[test]
@@ -1753,6 +1841,7 @@ mod tests {
             &types(),
             &values(&["manzana", " apple \n\nMeaning: not a field\n@Food\nA: no\n#red", "", "Q: a fruit\n```\n\nMeaning: code\n```"]),
             &["#food".into(), "fruit food".into()],
+            &[],
             "cards/Food.md",
         )
         .unwrap();
@@ -1766,7 +1855,7 @@ mod tests {
         assert_eq!(r.cards[0].back, "apple\nMeaning\\: not a field\n\\@Food\nA\\: no\n\\#red\n\nQ: a fruit\n```\n\nMeaning: code\n```");
         assert_eq!(r.cards[0].tags, ["food", "fruit"]);
 
-        let err = |note_type: &str, v: &[&str]| write_note(note_type, &types(), &values(v), &[], "cards/Food.md").unwrap_err();
+        let err = |note_type: &str, v: &[&str]| write_note(note_type, &types(), &values(v), &[], &[], "cards/Food.md").unwrap_err();
         assert_eq!(err("Food", &["", "", "", "only a sentence"]), "Fill in a field for the front of a card and one for its back.");
         assert_eq!(err("Nope", &["a", "b"]), "There's no note type “Nope”.");
     }

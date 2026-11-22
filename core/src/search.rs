@@ -86,6 +86,9 @@ enum Number {
     Due,
     /// Whole days from the last review to the due date; new cards have none.
     Interval,
+    /// Study days since the card was added, 0 for today; cards without an `added` time
+    /// have none.
+    Added,
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +148,10 @@ impl Test {
                     },
                     Number::Interval => match c.interval {
                         Some(i) => i.div_euclid(DAY_SECS) as f64,
+                        None => return false,
+                    },
+                    Number::Added => match c.meta.get(crate::meta::ADDED).and_then(|t| crate::meta::parse_time(t)) {
+                        Some(added) => (today + DAY_SECS - 1 - added).div_euclid(DAY_SECS) as f64,
                         None => return false,
                     },
                 };
@@ -266,6 +273,7 @@ fn compile(token: &Token, today: i64, note_types: &[NoteTypeInfo]) -> Option<Tes
         "lapses" => Some(Number::Lapses),
         "due" => Some(Number::Due),
         "interval" => Some(Number::Interval),
+        "added" => Some(Number::Added),
         _ => None,
     };
     if let Some(field) = number {
@@ -345,6 +353,7 @@ mod tests {
             interval: None,
             note_type: None,
             fields: vec![],
+            meta: HashMap::new(),
             reps: 0,
             lapses: 0,
             suspended: false,
@@ -372,6 +381,7 @@ mod tests {
                 back: "coffee".into(),
                 deck: "lang/french/words".into(),
                 tags: tags(&["food"]),
+                meta: HashMap::from([("added".into(), crate::meta::format_time(NOW + 60, 0))]),
                 due: Some(NOW + 3 * DAY),
                 interval: Some(30 * DAY),
                 reps: 2,
@@ -383,6 +393,7 @@ mod tests {
                 deck: "science".into(),
                 kind: CardKind::Cloze,
                 tags: tags(&["chem::basics"]),
+                meta: HashMap::from([("added".into(), crate::meta::format_time(NOW - 3 * DAY, 0))]),
                 ..card("water")
             },
             CardSummary {
@@ -454,6 +465,14 @@ mod tests {
         check("#", ALL);
         check("#chem::basics", &["water"]);
         check("#chem::*", &["water"]);
+    }
+
+    #[test]
+    fn added_counts_study_days_back() {
+        check("added<1", &["cafe"]);
+        check("added<=3", &["cafe", "water"]);
+        check("added>0", &["water"]);
+        check("-added<1", &["paris", "water", "leech"]);
     }
 
     #[test]

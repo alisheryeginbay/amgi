@@ -9,6 +9,7 @@ pub mod config;
 pub mod format;
 pub mod lint;
 pub mod media;
+pub mod meta;
 pub mod parser;
 pub mod scheduler;
 pub mod scripts;
@@ -209,6 +210,8 @@ pub struct CardSummary {
     pub note_type: Option<String>,
     /// The note's fields as Markdown, in its note type's order; empty without a note.
     pub fields: Vec<String>,
+    /// Its `<!-- key: value -->` lines, such as `added`.
+    pub meta: HashMap<String, String>,
 }
 
 /// Everything known about one card: its content, schedule, memory and review history.
@@ -509,6 +512,8 @@ struct Inner {
     /// Whether a card is suspended when it becomes a leech.
     leech_suspend: bool,
     utc_offset_secs: i64,
+    /// The time new cards are added at, instead of now, for tests.
+    clock: Option<i64>,
     /// When the study day starts, in seconds after local midnight.
     rollover_secs: i64,
     /// Why the database was reopened while the collection was open, shown with the
@@ -733,7 +738,7 @@ impl CardCollection {
 
     /// How many cards a note of `note_type` would make: 0 if it can't be added as it is.
     pub fn note_card_count(&self, note_type: String, values: Vec<String>) -> u32 {
-        parser::write_note(&note_type, &self.lock().note_types, &values, &[], "").map_or(0, |(_, ids)| ids.len() as u32)
+        parser::write_note(&note_type, &self.lock().note_types, &values, &[], &[], "").map_or(0, |(_, ids)| ids.len() as u32)
     }
 
     /// The note types without errors, by name.
@@ -888,6 +893,12 @@ impl CardCollection {
         Ok(file)
     }
 
+    /// Add cards at `now` instead of the time they're added.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, now: i64) {
+        self.lock().clock = Some(now);
+    }
+
     /// Why `card` can't be added, checked as `add_card` would without adding it.
     pub(crate) fn check_card(&self, card: &NewCard) -> Result<()> {
         self.lock().card_block(card).map(|_| ())
@@ -902,7 +913,7 @@ impl CardCollection {
     /// `back`, keeping it where it is with its own tags. Returns the ids of the cards it
     /// makes now; history moves to them when the front changed.
     pub(crate) fn update_card(&self, id: &str, kind: CardKind, front: &str, back: &str) -> Result<Vec<String>> {
-        let block = parser::write_card(kind, front, back, &[]).map_err(|message| AmgiError::InvalidCard { message })?;
+        let block = parser::write_card(kind, front, back, &[], &[]).map_err(|message| AmgiError::InvalidCard { message })?;
         self.lock().replace_block(id, &block)
     }
 
@@ -928,7 +939,7 @@ impl CardCollection {
             message: "This card isn't part of a note.".into(),
         })?;
         let path = card.path.clone();
-        let (block, _) = parser::write_note(&note_type, &inner.note_types, values, &[], &path)
+        let (block, _) = parser::write_note(&note_type, &inner.note_types, values, &[], &[], &path)
             .map_err(|message| AmgiError::InvalidCard { message })?;
         inner.replace_block(id, &block)
     }
@@ -973,6 +984,7 @@ impl CardCollection {
             leech_threshold: DEFAULT_LEECH_THRESHOLD,
             leech_suspend: false,
             utc_offset_secs: 0,
+            clock: None,
             rollover_secs: i64::from(DEFAULT_ROLLOVER_HOUR) * 3600,
             store_notice: None,
             answered: Vec::new(),
@@ -1503,6 +1515,7 @@ impl Inner {
             leech: state.is_some_and(|s| s.lapses >= self.leech_threshold),
             note_type: card.parsed.note.as_ref().map(|n| n.note_type.clone()),
             fields: card.parsed.note.as_ref().map(|n| n.values.clone()).unwrap_or_default(),
+            meta: card.parsed.meta.iter().cloned().collect(),
         }
     }
 
@@ -1732,6 +1745,11 @@ impl Inner {
         }
     }
 
+    /// The metadata a card amgi creates now gets: when it was added, in local time.
+    fn added_now(&self) -> [(String, String); 1] {
+        [(meta::ADDED.into(), meta::format_time(self.clock.unwrap_or_else(unix_now), self.utc_offset_secs))]
+    }
+
     fn add_card(&mut self, card: &NewCard) -> Result<Vec<String>> {
         let (deck, block, ids) = self.card_block(card)?;
         self.append(&deck, &block, &ids)?;
@@ -1741,7 +1759,7 @@ impl Inner {
     /// The deck, text and card ids `card` would be added as, or why it can't be.
     fn card_block(&self, card: &NewCard) -> Result<(String, String, Vec<String>)> {
         let invalid = |message: &str| AmgiError::InvalidCard { message: message.into() };
-        let block = parser::write_card(card.kind, &card.front, &card.back, &card.tags)
+        let block = parser::write_card(card.kind, &card.front, &card.back, &card.tags, &self.added_now())
             .map_err(|message| AmgiError::InvalidCard { message })?;
         let deck = card.deck.trim().trim_matches('/');
         if deck.is_empty() || deck.split('/').any(|part| part.trim().is_empty() || part.starts_with('.')) {
@@ -1767,7 +1785,7 @@ impl Inner {
         if deck.is_empty() || deck.split('/').any(|part| part.trim().is_empty() || part.starts_with('.')) {
             return Err(AmgiError::InvalidCard { message: "Choose a deck for the note.".into() });
         }
-        let (block, ids) = parser::write_note(&note.note_type, &self.note_types, &note.values, &note.tags, &deck_file(deck))
+        let (block, ids) = parser::write_note(&note.note_type, &self.note_types, &note.values, &note.tags, &self.added_now(), &deck_file(deck))
             .map_err(|message| AmgiError::InvalidCard { message })?;
         if let Some(existing) = ids.iter().find_map(|id| self.index.get(id)) {
             let card = &self.cards[*existing];
@@ -2344,6 +2362,9 @@ mod tests {
         StudyScope::Deck { name: name.into() }
     }
 
+    /// When cards in tests are added: `<!-- added: 2026-11-13T16:41:12Z -->`.
+    const ADDED_AT: i64 = 1_794_588_072;
+
     fn collection(files: &[(&str, &str)]) -> (PathBuf, CardCollection) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2357,6 +2378,7 @@ mod tests {
             fs::write(path, body).unwrap();
         }
         let c = CardCollection::with_store(dir.clone(), Store::open_in_memory().unwrap()).unwrap();
+        c.set_clock(ADDED_AT);
         (dir, c)
     }
 
@@ -2695,14 +2717,14 @@ mod tests {
             tags: vec!["#numbers".into()],
         };
         let ids = c.add_card(new("a", CardKind::Basic, "two")).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("cards/a.md")).unwrap(), "+++\ntags = [\"lang\"]\n+++\nQ: one\nA: 1\n\nQ: two\nA: 2\n#numbers\n");
+        assert_eq!(fs::read_to_string(dir.join("cards/a.md")).unwrap(), "+++\ntags = [\"lang\"]\n+++\nQ: one\nA: 1\n\nQ: two\nA: 2\n#numbers\n<!-- added: 2026-11-13T16:41:12Z -->\n");
         let info = c.card_info(ids[0].clone()).unwrap().unwrap();
         assert_eq!(info.tags, ["lang", "numbers"]);
 
         // A new file in a new folder; a cloze makes a card per gap.
         let ids = c.add_card(new("sub/deck", CardKind::Cloze, "[Seoul] is in [Korea].")).unwrap();
         assert_eq!(ids.len(), 2);
-        assert_eq!(fs::read_to_string(dir.join("cards/sub/deck.md")).unwrap(), "C: [Seoul] is in [Korea].\n#numbers\n");
+        assert_eq!(fs::read_to_string(dir.join("cards/sub/deck.md")).unwrap(), "C: [Seoul] is in [Korea].\n#numbers\n<!-- added: 2026-11-13T16:41:12Z -->\n");
 
         let err = |card| match c.add_card(card) {
             Err(AmgiError::InvalidCard { message }) => message,
@@ -3465,7 +3487,7 @@ mod tests {
         assert_eq!(c.add_note(note.clone()).unwrap().len(), 2);
         assert_eq!(
             fs::read_to_string(dir.join("cards/lang/es.md")).unwrap(),
-            "+++\nname = \"Spanish\"\n+++\n\n@Vocab\nWord: hola\nMeaning: hello\nAudio: ![](<@/media/hola (1).mp3>)\n#greeting\n"
+            "+++\nname = \"Spanish\"\n+++\n\n@Vocab\nWord: hola\nMeaning: hello\nAudio: ![](<@/media/hola (1).mp3>)\n#greeting\n<!-- added: 2026-11-13T16:41:12Z -->\n"
         );
         assert!(matches!(c.add_note(note), Err(AmgiError::InvalidCard { message }) if message.contains("cards/lang/es.md:5")));
         fs::remove_dir_all(dir).unwrap();
