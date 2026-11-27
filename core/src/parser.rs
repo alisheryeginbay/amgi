@@ -36,7 +36,8 @@
 //! A note starts at a line `@Vocabulary` naming its note type, defined in
 //! `note-types/Vocabulary.toml` by its `fields` and `cards`, the rules for which cards
 //! each note makes, such as `"Word -> Meaning"`. `Field: value` lines follow; each rule
-//! makes one basic card from the note, its sides the rule's fields in order.
+//! makes one basic card from the note, its sides the rule's fields in order. A note type
+//! may also name a `generator`, a script that makes cards from a note (see `generator`).
 
 use std::fmt::Write;
 
@@ -159,8 +160,14 @@ impl NoteTypes {
 
     /// Add note type `name` from its TOML file, returning the file's problems.
     pub fn insert(&mut self, name: &str, toml: &str) -> Vec<ParseWarning> {
+        self.insert_with_scripts(name, toml, &HashMap::new())
+    }
+
+    /// Add note type `name` from its TOML file, its `generator` one of `scripts`, the
+    /// script files beside it by file name, returning the file's problems.
+    pub fn insert_with_scripts(&mut self, name: &str, toml: &str, scripts: &HashMap<String, String>) -> Vec<ParseWarning> {
         let mut warnings = Vec::new();
-        let note_type = NoteType::from_toml(toml, &mut warnings);
+        let note_type = NoteType::from_toml(toml, scripts, &mut warnings);
         self.types.insert(name.to_string(), note_type);
         warnings
     }
@@ -191,6 +198,7 @@ impl NoteTypes {
 struct NoteTypeFile {
     fields: Vec<String>,
     cards: Vec<String>,
+    generator: Option<String>,
 }
 
 /// The fields of a deck's notes and the cards each note makes.
@@ -198,6 +206,8 @@ struct NoteTypeFile {
 pub(crate) struct NoteType {
     fields: Vec<String>,
     rules: Vec<Rule>,
+    /// A script that makes more cards from each note.
+    generator: Option<crate::generator::Generator>,
 }
 
 /// One card per note: these fields on the front, these on the back, as indexes into
@@ -434,8 +444,9 @@ fn front_matter(source: &str, out: &mut ParseResult) -> usize {
 impl NoteType {
     /// A note type from its file's `fields` and `cards`. Without `cards`, a note's
     /// first field is the front and the rest the back. `None` if it has no usable
-    /// fields; rules with problems are left out.
-    fn from_toml(toml: &str, warnings: &mut Vec<ParseWarning>) -> Option<NoteType> {
+    /// fields, or a `generator` that isn't in `scripts` or doesn't compile; rules with
+    /// problems are left out.
+    fn from_toml(toml: &str, scripts: &HashMap<String, String>, warnings: &mut Vec<ParseWarning>) -> Option<NoteType> {
         match toml::from_str::<NoteTypeFile>(toml) {
             Ok(file) => {
                 // A problem's line is the first that mentions it, from `cards` on for a rule.
@@ -445,9 +456,28 @@ impl NoteType {
                     let (from, needle) = if rule { (cards, toml_string(needle)) } else { (0, needle.to_string()) };
                     lines[from..].iter().position(|l| l.contains(&needle)).map_or(1, |i| (from + i) as u32 + 1)
                 };
-                note_type(&file.fields, &file.cards, &mut |message, needle, rule| {
+                let generator = match &file.generator {
+                    None => None,
+                    Some(name) => {
+                        let line = line_of("generator", false);
+                        let compiled = match scripts.get(name.as_str()) {
+                            Some(source) => crate::generator::Generator::compile(name, source),
+                            None => Err(format!("`generator` names `{name}`, which isn't in `{NOTE_TYPES_DIR}/`")),
+                        };
+                        match compiled {
+                            Ok(g) => Some(g),
+                            Err(message) => {
+                                warnings.push(ParseWarning { line, message });
+                                return None;
+                            }
+                        }
+                    }
+                };
+                let mut note_type = note_type(&file.fields, &file.cards, generator.is_some(), &mut |message, needle, rule| {
                     warnings.push(ParseWarning { line: line_of(needle, rule), message })
-                })
+                })?;
+                note_type.generator = generator;
+                Some(note_type)
             }
             Err(e) => {
                 let line = e.span().map_or(1, |span| toml[..span.start].lines().count().max(1) as u32);
@@ -458,8 +488,9 @@ impl NoteType {
     }
 }
 
-/// `warn` takes a problem, the text it is about and whether that is a card rule.
-fn note_type(fields: &[String], cards: &[String], warn: &mut dyn FnMut(String, &str, bool)) -> Option<NoteType> {
+/// `warn` takes a problem, the text it is about and whether that is a card rule. With a
+/// `generator`, a note type needs no rules.
+fn note_type(fields: &[String], cards: &[String], generator: bool, warn: &mut dyn FnMut(String, &str, bool)) -> Option<NoteType> {
     let mut names: Vec<String> = Vec::new();
     for name in fields.iter().map(|f| f.trim()) {
         if name.is_empty() || name.contains(':') || ["Q", "A", "C"].contains(&name) {
@@ -477,7 +508,7 @@ fn note_type(fields: &[String], cards: &[String], warn: &mut dyn FnMut(String, &
         return None;
     }
     let mut rules: Vec<Rule> = Vec::new();
-    if cards.is_empty() {
+    if cards.is_empty() && !generator {
         if names.len() < 2 {
             warn("notes need two fields, or `cards` to say which make a card".into(), "fields", false);
             return None;
@@ -516,7 +547,7 @@ fn note_type(fields: &[String], cards: &[String], warn: &mut dyn FnMut(String, &
         }
         rules.push(Rule { front, back, typed });
     }
-    Some(NoteType { fields: names, rules })
+    Some(NoteType { fields: names, rules, generator: None })
 }
 
 /// A TOML basic string.
@@ -1025,10 +1056,45 @@ fn note_cards(p: &Pending, types: &NoteTypes, tags: Vec<String>, meta: Vec<(Stri
             old_id,
         });
     }
+    if let Some(generator) = &note_type.generator {
+        let fields: Vec<(&str, String)> = note_type.fields.iter().zip(&note.values).map(|(n, v)| (n.as_str(), v.clone())).collect();
+        match generator.run(&fields) {
+            Ok(generated) => {
+                for g in generated {
+                    // Keyed cards take their id from the key, so editing their front
+                    // keeps their history; the rest from their front, as rules' do.
+                    let (id, old_id) = match &g.key {
+                        Some(key) => out.ids("key", key, &[]),
+                        None => out.ids("basic", &g.front, &[]),
+                    };
+                    cards.push(ParsedCard {
+                        id,
+                        kind: CardKind::Basic,
+                        front: g.front,
+                        back: g.back,
+                        line: p.line,
+                        tags: tags.clone(),
+                        meta: meta.clone(),
+                        note: Some(note.clone()),
+                        typed: None,
+                        old_id,
+                    });
+                }
+            }
+            Err(message) => {
+                out.warnings.push(ParseWarning { line: p.line, message });
+                return;
+            }
+        }
+    }
     if cards.is_empty() {
         out.warnings.push(ParseWarning {
             line: p.line,
-            message: "note makes no cards: each card needs a front field and a back field filled in".into(),
+            message: if note_type.generator.is_some() {
+                "note makes no cards: its note type's script made none with both sides filled in".into()
+            } else {
+                "note makes no cards: each card needs a front field and a back field filled in".into()
+            },
         });
     }
     out.cards.extend(cards);
