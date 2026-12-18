@@ -63,6 +63,22 @@ pub fn blue(s: impl Display) -> String {
     paint("34", s)
 }
 
+/// A day in the activity calendar, `level` 0 (none) to 4 (most): dim, plain, bright
+/// and bold bright blue. `None` without color, so the caller can draw levels apart
+/// with shapes instead.
+pub fn heat(level: usize, s: impl Display) -> Option<String> {
+    let codes = ["2", "2;34", "34", "94", "1;94"][level.min(4)];
+    ENABLED.load(Ordering::Relaxed).then(|| paint(codes, s))
+}
+
+/// Columns in the terminal stdout is, if it is one.
+pub fn terminal_width() -> Option<usize> {
+    // SAFETY: `ioctl` with `TIOCGWINSZ` only fills in the `winsize` it's given.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+    (ok && size.ws_col > 0).then_some(size.ws_col as usize)
+}
+
 /// Paths to cards, as compilers print them.
 pub fn path(s: impl Display) -> String {
     paint("36", s)
