@@ -109,6 +109,13 @@ impl OldDatabase {
         // SQLite makes the copy, so a write a crash cut short is undone first.
         Connection::open(&path)?.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
         let conn = Connection::open(copy)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > MIGRATIONS.len() as i64 {
+            // It may keep something that would be left behind.
+            return Err(AmgiError::Reviews {
+                message: format!("{DB_FILE} was written by a newer version of Amgi, so it was left as it is: update Amgi to open this collection"),
+            });
+        }
         migrate(&conn)?;
         Ok(Some(OldDatabase { path, conn }))
     }

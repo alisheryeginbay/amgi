@@ -376,6 +376,20 @@ fn a_database_that_wont_come_across_is_left_alone() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_database_from_a_newer_version_is_left_alone() {
+    let (dir, c) = collection(&[DECK]);
+    drop(c);
+    let conn = old_database::tests::empty(&dir.join(DB_FILE));
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    conn.pragma_update(None, "user_version", version + 1).unwrap();
+    drop(conn);
+    let error = CardCollection::open(dir.to_string_lossy().into_owned()).err().unwrap().to_string();
+    assert!(error.contains("newer version"), "{error}");
+    assert!(dir.join(DB_FILE).exists() && !dir.join(".amgi.sqlite.migrated").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The same package imported on two devices before they sync.
 #[test]
 fn an_import_on_two_devices_counts_once() {
