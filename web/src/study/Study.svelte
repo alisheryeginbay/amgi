@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  /** The last leech noticed, kept across remounts so the same notice never shows twice. */
+  let lastLeechId = 0;
+</script>
+
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { cubicOut } from "svelte/easing";
@@ -63,17 +68,24 @@
   const preview = $derived(shown?.preview ?? false);
   const showProgress = $derived((shown?.progress ?? true) && !preview);
 
-  // A leech is noted beside the next card's stage for a few seconds.
+  // A leech is noted beside the next card's stage for a few seconds, once: the app
+  // keeps sending it until the next answer, so a notice that has faded stays gone.
   const LEECH_SHOWN_MS = 6000;
   let leech = $state.raw<LeechNotice | null>(null);
   let leechTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const next = app.study?.leech ?? null;
     untrack(() => {
-      if (next?.id === leech?.id) return;
+      if (!next) {
+        clearTimeout(leechTimer);
+        leech = null;
+        return;
+      }
+      if (next.id <= lastLeechId) return;
+      lastLeechId = next.id;
       clearTimeout(leechTimer);
       leech = next;
-      if (next) leechTimer = setTimeout(() => (leech = null), LEECH_SHOWN_MS);
+      leechTimer = setTimeout(() => (leech = null), LEECH_SHOWN_MS);
     });
   });
   onDestroy(() => clearTimeout(leechTimer));
@@ -210,7 +222,9 @@
         {#if leech}
           <span class="leech" title="Leeches are cards you keep forgetting, which usually need rewording or splitting. `amgi search is:leech` lists them; ⌘Z takes the answer back.">
             <Icon name="warning" size={14} />
-            {leech.suspended ? "Suspended the last card, a leech" : "The last card is a leech"}: forgotten {leech.lapses} times
+            <span class="leech-text">
+              {leech.suspended ? "Suspended the last card, a leech" : "The last card is a leech"}: forgotten {leech.lapses === 1 ? "once" : `${leech.lapses} times`}
+            </span>
           </span>
         {/if}
       </div>
@@ -305,6 +319,13 @@
     min-width: 0;
     color: var(--secondary-label);
     animation: fade-in 0.2s var(--ease-out);
+  }
+
+  /* A narrow window cuts the notice short rather than wrapping it under the stage. */
+  .leech-text {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .status .leech :global(svg) {

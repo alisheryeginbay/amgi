@@ -737,36 +737,54 @@ const SPARKLINE_DAYS: u32 = 60;
 
 /// Days as a grid, a column per week and a row per weekday from Monday, like the
 /// contribution graph on GitHub, with month names above.
+/// Cells are squares in color, as on GitHub, and shades without it.
 fn calendar(values: &[u32], start: i64) -> Vec<String> {
     const SHADES: [&str; 5] = ["·", "░", "▒", "▓", "█"];
+    let cell = |level: usize| style::heat(level, if level == 0 { "·" } else { "■" }).unwrap_or(SHADES[level].into());
     let levels = text::levels(values);
     let first = text::weekday_index(start);
     let weeks = (first + values.len()).div_ceil(7);
-    let mut months = String::new();
-    let mut last_month = "";
+    // A space between weeks when the terminal has room, as GitHub's grid has.
+    const MARGIN: usize = 2 + 4;
+    let step = if style::terminal_width().is_none_or(|w| w >= MARGIN + weeks * 2) { 2 } else { 1 };
+
+    // Each month's name over the week it starts in, left out where it would run into
+    // the next one, as a first month with only a few days in range would.
+    let mut starts: Vec<(usize, &str)> = vec![];
     for week in 0..weeks {
         // The week's first day in range.
         let day = (week * 7).saturating_sub(first);
         let month = text::month(start + day as i64 * DAY);
-        if month != last_month && width(&months) <= week {
-            months = pad(&months, week) + month;
+        if starts.last().is_none_or(|&(_, m)| m != month) {
+            starts.push((week * step, month));
         }
-        last_month = month;
+    }
+    let mut months = String::new();
+    for (i, &(column, month)) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).map_or(usize::MAX, |&(c, _)| c);
+        if column >= width(&months) + usize::from(!months.is_empty()) && next > column + month.len() {
+            months = pad(&months, column) + month;
+        }
     }
     let mut lines = vec![format!("    {}", dim(months))];
     for row in 0..7 {
         let name = ["Mon", "", "Wed", "", "Fri", "", ""][row];
         let mut line = format!("{} ", dim(pad(name, 3)));
         for week in 0..weeks {
-            let cell = (week * 7 + row).checked_sub(first).and_then(|day| levels.get(day));
-            line += &match cell {
-                None => " ".to_string(),
-                Some(0) => dim(SHADES[0]),
-                Some(&level) => blue(SHADES[level]),
-            };
+            let level = (week * 7 + row).checked_sub(first).and_then(|day| levels.get(day));
+            line += &level.map_or(" ".into(), |&level| cell(level));
+            if step == 2 {
+                line += " ";
+            }
         }
         lines.push(line.trim_end().to_string());
     }
+    // A key under the grid's right edge.
+    let key: Vec<String> = (0..5).map(cell).collect();
+    let key = format!("{} {} {}", dim("Less"), key.join(" "), dim("More"));
+    let grid = 4 + weeks * step - (step - 1);
+    let key_width = "Less ■ ■ ■ ■ ■ More".chars().count();
+    lines.push(format!("{}{key}", " ".repeat(grid.saturating_sub(key_width))));
     lines
 }
 

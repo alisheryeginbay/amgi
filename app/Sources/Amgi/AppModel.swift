@@ -43,6 +43,8 @@ final class AppModel {
     private(set) var canUndoAnswer = false
     /// The last answer made its card a leech; shown beside the next card.
     private(set) var leechNotice: LeechNotice?
+    /// Leeches noted since launch, so each notice gets an id the page hasn't seen.
+    private var leechCount = 0
     private(set) var importing = false
     /// The card the Card Info window shows, kept current as cards are studied or edited.
     private(set) var infoCard: CardInfo?
@@ -441,7 +443,8 @@ final class AppModel {
             var leech: Leech?
             perform { leech = try collection.answer(cardId: card.id, rating: rating, takenMs: taken) }
             leechNotice = leech.map {
-                LeechNotice(id: (leechNotice?.id ?? 0) + 1, lapses: $0.lapses, suspended: $0.suspended)
+                leechCount += 1
+                return LeechNotice(id: leechCount, lapses: $0.lapses, suspended: $0.suspended)
             }
             canUndoAnswer = collection.canUndoAnswer()
             study = .none

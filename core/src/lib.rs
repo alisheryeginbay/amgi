@@ -7,6 +7,7 @@ pub mod anki;
 pub mod anki_connect;
 pub mod config;
 pub mod format;
+mod generator;
 pub mod lint;
 pub mod log;
 pub mod media;
@@ -1115,7 +1116,7 @@ impl Inner {
         let mut note_types: Vec<PathBuf> = match fs::read_dir(self.root.join(parser::NOTE_TYPES_DIR)) {
             Ok(entries) => entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "toml") && p.is_file())
+                .filter(|p| p.extension().is_some_and(|e| e == "toml" || e == "rhai") && p.is_file())
                 .filter(|p| p.file_stem().is_some_and(|s| !s.to_string_lossy().starts_with('.')))
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -1310,12 +1311,19 @@ impl Inner {
         Ok(Some(edited))
     }
 
-    /// Every `note-types/Name.toml`, as note type `Name`.
+    /// Every `note-types/Name.toml`, as note type `Name`, with the `.rhai` scripts beside
+    /// them for their `generator`s.
     fn load_note_types(&mut self, files: &[(PathBuf, String)]) {
         self.note_types = parser::NoteTypes::default();
-        for (file, text) in files {
+        let is_script = |file: &PathBuf| file.extension().is_some_and(|e| e == "rhai");
+        let scripts: HashMap<String, String> = files
+            .iter()
+            .filter(|(file, _)| is_script(file))
+            .filter_map(|(file, text)| Some((file.file_name()?.to_string_lossy().into_owned(), text.clone())))
+            .collect();
+        for (file, text) in files.iter().filter(|(file, _)| !is_script(file)) {
             let Some(name) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-            for w in self.note_types.insert(&name, text) {
+            for w in self.note_types.insert_with_scripts(&name, text, &scripts) {
                 self.warnings.push(CollectionWarning { path: relative(&self.root, file), line: w.line, message: w.message });
             }
         }
@@ -3406,6 +3414,49 @@ pub(crate) mod tests {
         let fronts: Vec<_> = inner.cards.iter().filter(|c| c.path == "cards/c.md").map(|c| c.parsed.front.as_str()).collect();
         assert_eq!(fronts, ["cinco"]);
         drop(inner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn note_types_make_cards_with_their_scripts() {
+        // One card per item of a list, asking for it after the one before.
+        let script = r#"
+            fn cards(note) {
+                let items = note.Items.split("\n");
+                let out = [];
+                for (item, i) in items {
+                    let before = if i == 0 { note.Name } else { items[i - 1] };
+                    out.push(#{ front: before + " …", back: item, key: note.Name + "/" + item });
+                }
+                out
+            }
+        "#;
+        let (dir, c) = collection(&[
+            ("note-types/List.toml", "fields = [\"Name\", \"Items\"]\ngenerator = \"List.rhai\"\n"),
+            ("note-types/List.rhai", script),
+            ("note-types/Missing.toml", "fields = [\"Name\"]\ngenerator = \"Gone.rhai\"\n"),
+            ("note-types/Broken.toml", "fields = [\"Name\"]\ngenerator = \"Broken.rhai\"\n"),
+            ("note-types/Broken.rhai", "fn cards(note) { [#{ front: note.Name }] }"),
+            ("lists.md", "@List\nName: Colours\nItems: red\ngreen\nblue\n\n@Broken\nName: x\n"),
+        ]);
+        let warnings: Vec<_> = c.warnings().into_iter().map(|w| format!("{}:{}: {}", w.path, w.line, w.message)).collect();
+        assert_eq!(
+            warnings,
+            [
+                "note-types/Missing.toml:2: `generator` names `Gone.rhai`, which isn't in `note-types/`",
+                "cards/lists.md:7: `Broken.rhai`: card 1 needs a `front` and a `back`",
+            ]
+        );
+        let cards = c.cards(StudyScope::All);
+        let sides: Vec<_> = cards.iter().map(|b| (b.front.as_str(), b.back.as_str())).collect();
+        assert_eq!(sides, [("Colours …", "red"), ("red …", "green"), ("green …", "blue")]);
+        let blue = cards[2].id.clone();
+
+        // A card's id comes from its key, so a new item before it keeps its history.
+        fs::write(dir.join("cards/lists.md"), "@List\nName: Colours\nItems: red\ngreen\nteal\nblue\n").unwrap();
+        c.reload().unwrap();
+        let cards = c.cards(StudyScope::All);
+        assert_eq!((cards[3].front.as_str(), cards[3].id.as_str()), ("teal …", blue.as_str()));
         fs::remove_dir_all(dir).unwrap();
     }
 

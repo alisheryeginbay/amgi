@@ -558,7 +558,7 @@ fn tidy(s: &str) -> String {
         };
         // A quote holds the line it opens on; an indent starts on the next.
         let applies: Vec<&Open> = open.iter().filter(|(o, fresh)| *o == Open::Quote || !fresh).map(|(o, _)| o).collect();
-        lines.push(prefix(&applies) + &l);
+        lines.push(prefix(&applies) + l.as_str());
     }
     // Quote markers and list indents, outermost first. A quote may be indented by at
     // most three spaces, so deeper list indents before it are capped there.

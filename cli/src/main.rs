@@ -108,8 +108,9 @@ enum Command {
     },
     /// Streak, time, retention, card counts, recent reviews and the coming days' workload.
     Stats {
-        /// Days of review history to show.
-        #[arg(long, default_value_t = 30)]
+        /// Days of review history to show, as a calendar like GitHub's, or as a line of
+        /// bars for 60 days or fewer.
+        #[arg(long, default_value_t = 365)]
         days: u32,
         /// Only this deck and its subdecks, such as `lang/french`.
         #[arg(long, short)]
