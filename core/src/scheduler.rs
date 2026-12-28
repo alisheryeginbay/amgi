@@ -20,7 +20,7 @@ const MAX_INTERVAL_DAYS: f32 = 36_500.0;
 pub const FSRS6_PARAMETERS: usize = 21;
 pub const FSRS7_PARAMETERS: usize = 34;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Enum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rating {
     Again = 1,

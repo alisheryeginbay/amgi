@@ -1,6 +1,7 @@
 # Syncing reviews between devices
 
-Status: a proposal; none of it is built.
+Status: the log format and replay are built, in `core/src/log.rs`, but not used yet; the
+rest is a proposal.
 
 Amgi should let one person study the same collection on a Mac and an iPhone, offline on
 either, and end up with every review and one schedule. The files travel by iCloud Drive;
@@ -56,8 +57,8 @@ rather than schedule from a history it can't fully read.
 
 ```json
 {"amgi-log":1}
-{"n":41,"t":"review","at":1798448400,"card":"9f86d081884c7d65","after":["mac-7f3a9c:12"],"rating":3,"days":4,"stage":2,"interval":864000,"ms":5200,"tz":18000}
-{"n":42,"t":"undo","at":1798448405,"event":"mac-7f3a9c:41"}
+{"n":41,"at":1798448400,"t":"review","card":"9f86d081884c7d65","after":["mac-7f3a9c:12"],"rating":3,"days":4,"stage":2,"interval":864000,"ms":5200,"tz":18000}
+{"n":42,"at":1798448405,"t":"undo","event":"mac-7f3a9c:41"}
 ```
 
 Every event has:
@@ -98,7 +99,8 @@ and are already recalculated when parameters change (`recalculate_memories`).
 
 1. **Collect** the events of every `.jsonl` file under `reviews/`, one per id. Any extra
    copy of a file, such as a conflict copy, therefore does no harm.
-2. **Drop duplicates**: `imported` reviews with the same card, time and rating are one.
+2. **Drop duplicates**: `imported` reviews with the same card, time and rating are one, as
+   are resets with the same card and time.
    This covers a database migrated, or an Anki deck imported, on two devices. An `after`
    naming a dropped one means the one kept.
 3. **Group into histories**: events linked through `after` belong together. A history
@@ -110,7 +112,7 @@ and are already recalculated when parameters change (`recalculate_memories`).
 6. **Replay** in order, as `Inner::replay` does for imports. Each review gives a memory
    state with the current parameters. Then:
    - If the device knew of every review now before it, use its `interval`, `days` and `stage`.
-   - If not, or if one it knew of was undone since, count `days` again with its `tz`, and
+   - If not, or if one in its `after` was undone, count `days` again with its `tz`, and
      work out the stage and interval again with the current parameters and retention.
 
 Only the cards an incoming event touches need replaying.
@@ -127,7 +129,7 @@ A card was last reviewed ten days ago, as event `mac-7f3a9c:12`. Both devices ar
 (The intervals are made up.) Once synced, both devices put the Mac's review first and keep
 its interval. The iPhone's didn't know of it, so it becomes a second look three hours
 later, and its interval is worked out again from there. Both reviews count, and the next
-one names the iPhone's in its `after` and is ordinary again.
+one names both in its `after` and is ordinary again.
 
 ### Undo
 
@@ -180,8 +182,9 @@ front.
   device allows its own full number, so a day can go over.
 - **`amgi.toml`** syncs as a file. New parameters from `amgi optimize` make each device
   recalculate memories, and due dates stay, as now.
-- **Suspending** edits the deck file. It is the one thing the iPhone app would write
-  outside its log, so it can conflict with an edit of the same deck on the Mac.
+- **Suspending** edits the deck file, on the iPhone as on the Mac. It is the one thing the
+  iPhone app writes outside its log, so it can conflict with an edit of the same deck on
+  the Mac; the app shows a warning if iCloud reports one.
 
 ## Migration
 
@@ -239,7 +242,7 @@ tool that copies files will do.
 
 ## Changes in the code
 
-- `core/src/log.rs`, new: the format, reading, appending, ordering.
+- `core/src/log.rs`, done: the format, reading, appending and replay.
 - `core/src/store.rs`: opens the cache path. `review_log` rows gain their event id and
   `card_state` is written from replays. `undo_review`, `move_history` and `import` append
   events. The queries for stats stay.
@@ -265,7 +268,7 @@ The API the app uses need not change.
 
 ## Order of work
 
-1. The log format and replay, with their tests, not yet used.
+1. The log format and replay, with their tests, not yet used. Done.
 2. The store on top of the logs, and migration. Rehearse on a copy, then use it on the Mac
    for a while with the collection where it is now.
 3. The iPhone app and its iCloud folder.
@@ -273,7 +276,4 @@ The API the app uses need not change.
 
 ## To decide
 
-- **Suspending on the iPhone.** Proposed: edit the deck file, as on the Mac, and show a
-  warning if iCloud reports a conflict. The alternative is leaving it out of the first
-  version.
 - **Old databases.** Proposed: keep `.amgi.sqlite.migrated` until it's deleted by hand.

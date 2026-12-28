@@ -8,6 +8,7 @@ pub mod anki_connect;
 pub mod config;
 pub mod format;
 pub mod lint;
+pub mod log;
 pub mod media;
 pub mod meta;
 pub mod parser;
