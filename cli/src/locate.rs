@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use amgi_core::{CardCollection, DB_FILE};
+use amgi_core::{CARDS_DIR, CardCollection, DB_FILE, REVIEWS_DIR};
 
 use crate::text;
 
@@ -26,10 +26,14 @@ pub fn open(dir: Option<&Path>) -> Result<Arc<CardCollection>, String> {
     Ok(collection)
 }
 
-/// The nearest folder at or above the current one holding a review database, as git finds `.git`.
+/// The nearest folder at or above the current one that amgi has opened, as git finds
+/// `.git`: one with `reviews` beside `cards`, or a review database from before the logs.
 fn find_upwards() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    cwd.ancestors().find(|dir| dir.join(DB_FILE).is_file()).map(Path::to_path_buf)
+    let opened = |dir: &&Path| {
+        (dir.join(REVIEWS_DIR).is_dir() && dir.join(CARDS_DIR).is_dir()) || dir.join(DB_FILE).is_file()
+    };
+    cwd.ancestors().find(opened).map(Path::to_path_buf)
 }
 
 /// The folder last opened in the app.

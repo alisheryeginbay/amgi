@@ -2,12 +2,11 @@
 //! have one writer. A device appends to its own, `reviews/<device>/2026-12.jsonl`, so
 //! file sync never has two versions of one to merge; [`replay`] merges their events.
 //! `docs/sync.md` describes the whole design.
-//!
-//! Nothing uses these yet: reviews are still kept in the collection's database.
+//! `store.rs` caches the result and `sync.rs` keeps it in step.
 
 mod replay;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -161,7 +160,7 @@ struct Header {
 
 impl Event {
     /// Its line in the log, with the newline.
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         let line = Line { n: self.id.n, at: self.at, kind: self.kind.clone() };
         serde_json::to_string(&line).expect("events have string keys") + "\n"
     }
@@ -215,6 +214,32 @@ fn whole_lines(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
 }
 
+/// A log file's size and modification time, in nanoseconds, which change when it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub size: i64,
+    pub modified: i64,
+}
+
+pub fn stamp(file: &Path) -> io::Result<Stamp> {
+    let meta = fs::metadata(file)?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+    Ok(Stamp { size: meta.len() as i64, modified })
+}
+
+/// The log files of the collection at `root` as they are now, by path from the root. Any
+/// `.jsonl` file in a device's folder counts, whatever its name, so copies made over a
+/// sync conflict do too.
+pub fn files(root: &Path) -> io::Result<BTreeMap<String, Stamp>> {
+    let mut files = BTreeMap::new();
+    for folder in visible(&root.join(REVIEWS_DIR))?.into_iter().filter(|f| f.is_dir()) {
+        for file in visible(&folder)?.into_iter().filter(|f| f.extension().is_some_and(|e| e == "jsonl")) {
+            files.insert(crate::relative(root, &file), stamp(&file)?);
+        }
+    }
+    Ok(files)
+}
+
 /// Every device's events.
 #[derive(Debug, Default)]
 pub struct Logs {
@@ -222,41 +247,30 @@ pub struct Logs {
     pub warnings: Vec<CollectionWarning>,
 }
 
-/// Read every log of the collection at `root`. Any `.jsonl` file in a device's folder
-/// counts, whatever its name, so copies made over a sync conflict are read too, and an
-/// event found twice is one.
-pub fn read(root: &Path) -> Result<Logs, ReadError> {
+/// Read the log `files` of the collection at `root`. An event found twice is one.
+pub fn read<'a>(root: &Path, files: impl IntoIterator<Item = &'a String>) -> Result<Logs, ReadError> {
     let mut logs = Logs::default();
-    for folder in visible(&root.join(REVIEWS_DIR))? {
-        if !folder.is_dir() {
-            continue;
+    for path in files {
+        let device = path.rsplit('/').nth(1).unwrap_or_default();
+        let parsed = parse(device, &fs::read(root.join(path))?)?;
+        for (line, why) in parsed.problems {
+            let message = format!("this line of the review log can't be read, so it's left out: {why}");
+            logs.warnings.push(CollectionWarning { path: path.clone(), line, message });
         }
-        let device = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        for file in visible(&folder)? {
-            if file.extension().is_none_or(|e| e != "jsonl") {
-                continue;
-            }
-            let path = crate::relative(root, &file);
-            let parsed = parse(&device, &fs::read(&file)?)?;
-            for (line, why) in parsed.problems {
-                let message = format!("this line of the review log can't be read, so it's left out: {why}");
-                logs.warnings.push(CollectionWarning { path: path.clone(), line, message });
-            }
-            for event in parsed.events {
-                match logs.events.entry(event.id.clone()) {
-                    Entry::Vacant(slot) => {
+        for event in parsed.events {
+            match logs.events.entry(event.id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(event);
+                }
+                Entry::Occupied(mut slot) if *slot.get() != event => {
+                    let message = format!("two different events are numbered {}, so one is left out", event.id);
+                    logs.warnings.push(CollectionWarning { path: path.clone(), line: 0, message });
+                    // Whichever file is read first, every device keeps the same one.
+                    if event.line() < slot.get().line() {
                         slot.insert(event);
                     }
-                    Entry::Occupied(mut slot) if *slot.get() != event => {
-                        let message = format!("two different events are numbered {}, so one is left out", event.id);
-                        logs.warnings.push(CollectionWarning { path: path.clone(), line: 0, message });
-                        // Whichever file is read first, every device keeps the same one.
-                        if event.line() < slot.get().line() {
-                            slot.insert(event);
-                        }
-                    }
-                    Entry::Occupied(_) => {}
                 }
+                Entry::Occupied(_) => {}
             }
         }
     }
@@ -291,20 +305,26 @@ impl Writer {
         Writer { folder: root.join(REVIEWS_DIR).join(device), device: device.to_string(), next }
     }
 
+    /// The file of the month `now` is in.
+    pub fn file(&self, now: i64) -> PathBuf {
+        self.folder.join(format!("{}.jsonl", &meta::format_time(now, 0)[..7]))
+    }
+
+    /// The id its `i`th event from now will have.
+    pub fn id(&self, i: usize) -> EventId {
+        EventId { device: self.device.clone(), n: self.next + i as u64 }
+    }
+
     /// Log events, each with its time, in the file of the month `now` is in. They're on
     /// disk once this returns; on an error none are logged.
     pub fn append(&mut self, now: i64, events: Vec<(i64, Kind)>) -> io::Result<Vec<Event>> {
-        let events: Vec<Event> = (self.next..)
-            .zip(events)
-            .map(|(n, (at, kind))| Event { id: EventId { device: self.device.clone(), n }, at, kind })
-            .collect();
+        let events: Vec<Event> =
+            events.into_iter().enumerate().map(|(i, (at, kind))| Event { id: self.id(i), at, kind }).collect();
         if events.is_empty() {
             return Ok(events);
         }
         fs::create_dir_all(&self.folder)?;
-        let month = &meta::format_time(now, 0)[..7];
-        let path = self.folder.join(format!("{month}.jsonl"));
-        let mut file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+        let mut file = File::options().read(true).write(true).create(true).truncate(false).open(self.file(now))?;
         // A line cut short by a crash was never reported as saved; write over it.
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;

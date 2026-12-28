@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "amgi", version, about = "Plain-text flash cards, from the terminal")]
 struct Cli {
-    /// Collection folder. Defaults to the folder holding `.amgi.sqlite` at or above the
-    /// current one, then to the folder last opened in the app.
+    /// Collection folder. Defaults to the one holding `cards` and `reviews` at or above
+    /// the current one, then to the folder last opened in the app.
     #[arg(long, short = 'C', global = true, env = "AMGI_DIR", value_name = "PATH")]
     dir: Option<PathBuf>,
 

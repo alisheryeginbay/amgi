@@ -1,19 +1,18 @@
 # Syncing reviews between devices
 
-Status: the log format and replay are built, in `core/src/log.rs`, but not used yet; the
-rest is a proposal.
+Status: Amgi keeps reviews in logs, as described here. The iPhone app and its iCloud folder
+are still a proposal.
 
 Amgi should let one person study the same collection on a Mac and an iPhone, offline on
 either, and end up with every review and one schedule. The files travel by iCloud Drive;
 this describes what's in them.
 
-## Why the database can't sync
+## Why a database can't sync
 
-Decks, media and `amgi.toml` are plain files, which any file sync carries. Reviews are in
-`.amgi.sqlite`, which every review rewrites. Study on two devices before they sync and
+Decks, media and `amgi.toml` are plain files, which any file sync carries. Reviews used to
+be in `.amgi.sqlite`, which every review rewrites. Study on two devices before they sync and
 there are two versions of one file; iCloud can't merge them, so one device's reviews are
-lost or left in a conflict copy. `Store::replaced` notices the swap but can't merge
-either.
+lost or left in a conflict copy.
 
 ## The idea
 
@@ -76,7 +75,7 @@ what tells a device that had seen a review from one that hadn't.
 |---|---|---|
 | `review` | see below | a card is answered |
 | `undo` | `event` | an answer is taken back with ⌘Z |
-| `move` | `card`, `after`, `to` | a card's id changes, as `move_history` handles now |
+| `move` | `card`, `after`, `to` | a card's id changes |
 | `reset` | `card`, `after` | an imported history made the card new again |
 | `set` | `card`, `after`, and any of `due`, `reps`, `lapses` | an imported schedule isn't what its reviews give |
 
@@ -93,7 +92,7 @@ A `review` has:
 - `imported`: true if it came from Anki or the old database.
 
 Stability and difficulty aren't logged. They follow from the ratings and the parameters,
-and are already recalculated when parameters change (`recalculate_memories`).
+and are worked out again when those change.
 
 ## From logs to schedules
 
@@ -109,13 +108,14 @@ and are already recalculated when parameters change (`recalculate_memories`).
 4. **Order** each card's events: an event comes after all those in its `after`; otherwise
    by `at`, then by id. A device whose clock was set back still has its reviews in order.
 5. **Remove** undone reviews.
-6. **Replay** in order, as `Inner::replay` does for imports. Each review gives a memory
+6. **Replay** in order. Each review gives a memory
    state with the current parameters. Then:
    - If the device knew of every review now before it, use its `interval`, `days` and `stage`.
    - If not, or if one in its `after` was undone, count `days` again with its `tz`, and
      work out the stage and interval again with the current parameters and retention.
 
-Only the cards an incoming event touches need replaying.
+When another device's log changes, everything is replayed: 100,000 reviews take under a
+second. The device's own answers go straight into the cache, which gives the same.
 
 ### Studied on both devices
 
@@ -146,7 +146,8 @@ old text starts a history of its own, and moving back and forth works.
 
 One gap: a *new* card first reviewed on the iPhone while its text is edited on the Mac has
 no earlier review to link to. That one review stays with the old id and the card is new
-again.
+again. The same goes for a card reviewed on a device that has the other's logs already but
+not yet its deck files.
 
 ## Writing
 
@@ -156,25 +157,24 @@ Under a lock file beside the cache, shared by the app and the command:
 2. Append the event as one line and flush it to disk.
 3. Update the cache in one transaction.
 
-The answer is saved once step 2 is done. After a crash between 2 and 3, the cache catches
-up at the next open.
+The answer is saved once step 2 is done. If step 3 fails, the cache catches up later.
 
 - **Half a line.** One at the end of the device's own log is cut off before the next write.
   At the end of another device's, it's left for the next sync. A bad line elsewhere is
   skipped with a warning naming the file and line.
-- **Own log not as left**, after a restore or a git checkout: reusing numbers could give
-  two events one id, so the device takes a new name and says so, much as it reports a
-  replaced database now. The files are believed over the cache.
+- **Own log not as left**, after a restore, a git checkout or a crash between 2 and 3, or
+  when the cache was copied to a new computer: reusing numbers could give two events one
+  id, so the device takes a new name. The files are believed over the cache, and if reviews
+  went from them a warning says how many.
 - **Cache deleted**: it's rebuilt and the device takes a new name. Old logs stay.
 - **Wrong clock**: an event more than a day in the future gets a warning. It isn't
   corrected; its `at` stays.
 
 ## Reading
 
-The cache keeps each file's size, modification time and last event. A file that only grew
-is read from where it ended; one changed any other way is read again whole. Logs are
-checked wherever decks are now: on open and on `reload`, as when the app comes to the
-front.
+The cache keeps each file's size and modification time, and is built again when one
+differs. Logs are checked on open, on `reload`, as when the app comes to the front, and
+before each answer.
 
 ## What stays separate or shared
 
@@ -190,7 +190,9 @@ front.
 
 It happens when a collection with `.amgi.sqlite` is opened:
 
-1. Let `move_settings_to_file` finish. If `amgi.toml` has errors, stop until it's fixed.
+1. In a copy, bring the database to its last version and join history still under a card's
+   old id, as opening it used to. Settings it kept from before `amgi.toml` go to the file;
+   if that has errors, stop until it's fixed.
 2. Turn `review_log` into events marked `imported`, each card's in order and linked by
    `after`: rating 0 becomes `reset`, the rest `review`. They go in a folder named after a
    hash of the rows, such as `reviews/old-51c0de/`, so two devices migrating the same
@@ -200,22 +202,25 @@ It happens when a collection with `.amgi.sqlite` is opened:
    - Anki cards rescheduled there, which the log never recorded;
    - dues shifted by the database migration that moved them off Anki's day start;
    - cards that had history under two ids, where the state kept only the later one's.
-4. Replay again from the files. Every card must have the same due date, last review, reps
-   and lapses, and there must be as many reviews as before. Memory states should agree to
-   rounding, except for cards joined from two ids.
+4. Replay again from the files. Every card must have the same reviews, due date, last
+   review, reps and lapses. Memory states aren't compared: they're worked out from the
+   same ratings, as they were whenever the parameters changed.
 5. Only then put the folder in place and rename the database to `.amgi.sqlite.migrated`.
+
+`.amgi.sqlite.migrated` stays until it's deleted by hand.
 
 If step 4 fails, the collection doesn't open, nothing in it has changed, and the error
 names the cards.
 
 An older Amgi would start an empty `.amgi.sqlite` in a migrated collection. The next open
-with a newer one migrates it like any other, so reviews made there aren't lost.
+with a newer one migrates it like any other, so reviews made there aren't lost, and keeps
+it as `.amgi.sqlite.migrated-2`.
 
 **Rehearsal.** Before the real collection, migrate a copy of it and compare `amgi stats`
 and `amgi forecast` with the original.
 
 **Going back.** Before studying: delete `reviews/`, rename the database back and use the
-older build. After studying, that loses the reviews since; the cache keeps today's
+older build. After studying, that loses the reviews since; the cache has much the same
 `review_log` and `card_state` tables, so a script could write a database from it.
 
 ## iCloud Drive
@@ -240,40 +245,18 @@ git init --separate-git-dir ~/Git/my-cards.git   # in the existing repository
 Between devices, use one or the other. The format itself doesn't depend on iCloud: any
 tool that copies files will do.
 
-## Changes in the code
+## In the code
 
-- `core/src/log.rs`, done: the format, reading, appending and replay.
-- `core/src/store.rs`: opens the cache path. `review_log` rows gain their event id and
-  `card_state` is written from replays. `undo_review`, `move_history` and `import` append
-  events. The queries for stats stay.
-- `core/src/lib.rs`: `answer`, `undo_answer`, `carry_over_history`, `replace_block` and
-  `import` go through the log; `reload` takes in new events; `replay` gains the rules
-  above; `reopen_replaced_store` goes.
-- `cli/src/locate.rs`: finds a collection by its `reviews/` folder, or by `.amgi.sqlite`
-  before migration. Opening a collection creates `reviews/`, as it creates the database
-  now.
-- `README.md`, `CONTRIBUTING.md` and `amgi --help` where they mention `.amgi.sqlite`.
-
-The API the app uses need not change.
-
-## Tests
-
-- **Any order.** Random histories on two or three devices, with undos, moves, forks and
-  wrong clocks, give the same schedules however the files are delivered and split.
-- **One device.** The same answers give the same due dates as today's code.
-- **Incremental.** Taking in events bit by bit gives the same cache as a rebuild.
-- **Crashes.** A log cut at every byte of its last line opens, and loses at most that line.
-- **Migration.** Databases with imports, resets, moved ids and FSRS-6 states, and one
-  database migrated twice.
+- `core/src/log.rs`: the format, reading and appending; `log/replay.rs`, from events to
+  schedules.
+- `core/src/store.rs`: the cache, and the queries for stats.
+- `core/src/sync.rs`: keeping the two in step, and this device's name and folder.
+- `core/src/old_database.rs`: migration.
 
 ## Order of work
 
-1. The log format and replay, with their tests, not yet used. Done.
-2. The store on top of the logs, and migration. Rehearse on a copy, then use it on the Mac
-   for a while with the collection where it is now.
+1. The log format and replay. Done.
+2. The store on top of the logs, and migration. Done; next, rehearse on a copy, then use it
+   on the Mac for a while with the collection where it is now.
 3. The iPhone app and its iCloud folder.
 4. Move the git data out and the collection into iCloud.
-
-## To decide
-
-- **Old databases.** Proposed: keep `.amgi.sqlite.migrated` until it's deleted by hand.

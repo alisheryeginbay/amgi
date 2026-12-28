@@ -71,8 +71,10 @@ impl<'a> Graph<'a> {
         let events: Vec<&Event> = by_id.values().collect();
         let mut kept = Vec::new();
         // The same history brought in on two devices is one: each event of it stands for
-        // its duplicates. `None` as the rating is a reset.
-        let mut imported: HashMap<(&str, i64, Option<Rating>), usize> = HashMap::new();
+        // its duplicates. `None` as the rating is a reset. The same thing twice on one
+        // device did happen twice, so they're counted.
+        let mut imported: HashMap<(&str, i64, Option<Rating>, usize), usize> = HashMap::new();
+        let mut times: HashMap<(&str, &str, i64, Option<Rating>), usize> = HashMap::new();
         let mut stands_for: HashMap<&EventId, usize> = HashMap::with_capacity(events.len());
         for (i, event) in events.iter().enumerate() {
             let Some((card, _)) = event.kind.card() else { continue };
@@ -81,7 +83,11 @@ impl<'a> Graph<'a> {
                 Kind::Reset { .. } => Some(None),
                 _ => None,
             };
-            let first = key.map_or(i, |rating| *imported.entry((card, event.at, rating)).or_insert(i));
+            let first = key.map_or(i, |rating| {
+                let time = times.entry((&event.id.device, card, event.at, rating)).or_default();
+                *time += 1;
+                *imported.entry((card, event.at, rating, *time)).or_insert(i)
+            });
             if first == i {
                 kept.push(i);
             }

@@ -63,7 +63,7 @@ pub struct Changed {
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Diff {
     pub added: Vec<Card>,
-    /// Their review history stays in the database but no card uses it any more.
+    /// Their review history stays in the logs but no card uses it any more.
     pub removed: Vec<Card>,
     pub changed: Vec<Changed>,
 }

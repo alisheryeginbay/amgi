@@ -1,7 +1,7 @@
 //! amgi: plain-text flash cards scheduled with FSRS.
 //!
-//! A collection is a directory of Markdown files; each file is a deck. Review
-//! state lives in `.amgi.sqlite` at the collection root.
+//! A collection is a directory of Markdown files; each file is a deck. Reviews are
+//! logged in its `reviews` folder.
 
 pub mod anki;
 pub mod anki_connect;
@@ -11,12 +11,14 @@ pub mod lint;
 pub mod log;
 pub mod media;
 pub mod meta;
+mod old_database;
 pub mod parser;
 pub mod scheduler;
 pub mod scripts;
 pub mod search;
 pub mod settings;
 pub mod store;
+mod sync;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -24,17 +26,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use log::REVIEWS_DIR;
+pub use old_database::DB_FILE;
 pub use parser::CardKind;
 pub use scheduler::{Rating, ReviewState};
 pub use scripts::Scripts;
 use parser::ParsedCard;
 use scheduler::{Elapsed, Memory, Parameters, PastReview, PlannedCard, RatingHabits, Scheduler};
 use search::Query;
+use old_database::OldDatabase;
 use store::{CardState, CardTime, LogEntry, LoggedReview, Store};
+use sync::{Before, Lock};
 
 uniffi::setup_scaffolding!();
 
-pub const DB_FILE: &str = ".amgi.sqlite";
 /// Folder at the collection root that imported images are copied to.
 pub const MEDIA_DIR: &str = "media";
 /// How the app links to a file in `media`: from the collection root, so the link works
@@ -48,8 +53,8 @@ const DAY_SECS: i64 = 86_400;
 const DEFAULT_ROLLOVER_HOUR: u8 = 4;
 /// When nothing else is left, a failed card due back within this window is shown early.
 const LEARN_AHEAD_SECS: i64 = 20 * 60;
-/// Keys of the settings the collection's database kept before `amgi.toml` did, moved
-/// to the file when the collection opens.
+/// Keys of the settings the collection's old database kept before `amgi.toml` did, moved
+/// to the file with its reviews.
 const RETENTION_KEY: &str = "desired_retention";
 const ROLLOVER_HOUR_KEY: &str = "rollover_hour";
 const REVIEWS_PER_DAY_KEY: &str = "reviews_per_day";
@@ -58,9 +63,6 @@ const NEW_PER_DAY_KEY: &str = "new_cards_per_day";
 const DEFAULT_NEW_PER_DAY: u32 = 20;
 const LEECH_THRESHOLD_KEY: &str = "leech_threshold";
 const LEECH_SUSPEND_KEY: &str = "leech_suspend";
-/// The parameters the memory states in the database were worked out with, as
-/// [`parameters_key`] gives them; the defaults when it's missing.
-const MEMORY_PARAMETERS_KEY: &str = "memory_parameters";
 /// Lapses that make a card a leech when the collection hasn't set its own, as in Anki.
 pub const DEFAULT_LEECH_THRESHOLD: u32 = 8;
 /// The most time one review counts, as Anki does by default: past this, the person
@@ -90,6 +92,9 @@ pub enum AmgiError {
     /// `~/.config/amgi/config.toml` can't be read, with a sentence naming the file and why.
     #[error("{message}")]
     Config { message: String },
+    /// The review logs can't be used, with a sentence saying why.
+    #[error("{message}")]
+    Reviews { message: String },
 }
 
 impl From<std::io::Error> for AmgiError {
@@ -517,7 +522,13 @@ struct Inner {
     clock: Option<i64>,
     /// When the study day starts, in seconds after local midnight.
     rollover_secs: i64,
-    /// Why the database was reopened while the collection was open, shown with the
+    /// This device's folder for the collection, which holds `store`'s file.
+    cache: PathBuf,
+    /// `store`'s revision that `states` is from.
+    revision: Option<i64>,
+    /// Problems in the review logs.
+    log_warnings: Vec<CollectionWarning>,
+    /// That reviews went from the logs while the collection was open, shown with the
     /// warnings until the app restarts.
     store_notice: Option<CollectionWarning>,
     /// Answers given since the collection was opened, latest last, for `undo_answer`.
@@ -581,11 +592,13 @@ struct Sources {
     strays: Vec<(PathBuf, String)>,
 }
 
-/// An answer that can be taken back: the card, its review's log row and its state before.
+/// An answer that can be taken back.
 struct Answered {
     card_id: String,
-    review_id: i64,
-    prev: Option<CardState>,
+    /// The review in this device's log.
+    event: log::EventId,
+    /// The card before it; `None` once other devices' reviews may have changed that.
+    before: Option<Before>,
     /// Whether the answer made the card a leech and suspended it.
     suspended: bool,
 }
@@ -621,12 +634,48 @@ pub struct CardCollection {
 
 #[uniffi::export]
 impl CardCollection {
-    /// Open the collection rooted at `root`, creating its database if needed.
+    /// Open the collection rooted at `root`. Reviews in a database from before the logs
+    /// are moved to one.
     #[uniffi::constructor]
     pub fn open(root: String) -> Result<Arc<Self>> {
         let root = PathBuf::from(root);
-        let store = Store::open(&root.join(DB_FILE))?;
-        Self::with_store(root, store).map(Arc::new)
+        let cache = sync::cache_folder(&root)?;
+        let store = {
+            let _lock = Lock::take(&cache)?;
+            sync::open_cache(&cache)?
+        };
+        let mut inner = Inner {
+            root,
+            store,
+            cache,
+            revision: None,
+            log_warnings: Vec::new(),
+            scheduler: Scheduler::default(),
+            cards: Vec::new(),
+            index: HashMap::new(),
+            deck_titles: HashMap::new(),
+            deck_note_types: HashMap::new(),
+            states: HashMap::new(),
+            warnings: Vec::new(),
+            note_types: parser::NoteTypes::default(),
+            scripts: Scripts::default(),
+            new_per_day: DEFAULT_NEW_PER_DAY,
+            new_rules: Vec::new(),
+            reviews_per_day: None,
+            leech_threshold: DEFAULT_LEECH_THRESHOLD,
+            leech_suspend: false,
+            utc_offset_secs: 0,
+            clock: None,
+            rollover_secs: i64::from(DEFAULT_ROLLOVER_HOUR) * 3600,
+            store_notice: None,
+            answered: Vec::new(),
+            sources: None,
+        };
+        inner.reload()?;
+        inner.move_old_database()?;
+        // Marks the folder as a collection from the start, for `amgi` to find.
+        fs::create_dir_all(inner.root.join(REVIEWS_DIR))?;
+        Ok(Arc::new(CardCollection { inner: Mutex::new(inner) }))
     }
 
     /// Re-read all Markdown files. Call after files change on disk. Returns whether
@@ -798,7 +847,7 @@ impl CardCollection {
 
     pub fn warnings(&self) -> Vec<CollectionWarning> {
         let inner = self.lock();
-        inner.warnings.iter().chain(&inner.store_notice).cloned().collect()
+        inner.warnings.iter().chain(&inner.log_warnings).chain(&inner.store_notice).cloned().collect()
     }
 
     /// Whether the deck files use Hangul, kana or Han characters, as of the last read.
@@ -954,7 +1003,7 @@ impl CardCollection {
     }
 
     /// Take the cards `ids`, with the rest of their notes and clozes, out of their
-    /// files. Their history stays in the database, so adding them back restores it.
+    /// files. Their history stays in the logs, so adding them back restores it.
     /// Returns how many blocks were removed.
     pub(crate) fn delete_cards(&self, ids: &[String]) -> Result<u32> {
         self.lock().edit_blocks(ids, |source, types, line| parser::replace_card(source, types, line, None).map(|s| (s, 1)))
@@ -973,83 +1022,26 @@ impl CardCollection {
         self.lock().import(import)
     }
 
-    fn with_store(root: PathBuf, store: Store) -> Result<Self> {
-        let states = store.states()?;
-        let mut inner = Inner {
-            root,
-            store,
-            scheduler: Scheduler::default(),
-            cards: Vec::new(),
-            index: HashMap::new(),
-            deck_titles: HashMap::new(),
-            deck_note_types: HashMap::new(),
-            states,
-            warnings: Vec::new(),
-            note_types: parser::NoteTypes::default(),
-            scripts: Scripts::default(),
-            new_per_day: DEFAULT_NEW_PER_DAY,
-            new_rules: Vec::new(),
-            reviews_per_day: None,
-            leech_threshold: DEFAULT_LEECH_THRESHOLD,
-            leech_suspend: false,
-            utc_offset_secs: 0,
-            clock: None,
-            rollover_secs: i64::from(DEFAULT_ROLLOVER_HOUR) * 3600,
-            store_notice: None,
-            answered: Vec::new(),
-            sources: None,
-        };
-        inner.reload()?;
-        inner.move_settings_to_file()?;
-        Ok(CardCollection {
-            inner: Mutex::new(inner),
-        })
-    }
-
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A panic mid-review leaves no partial state worth discarding: SQLite writes are transactional.
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.reopen_replaced_store();
-        inner
+        // A panic mid-review leaves no partial state worth discarding: a review is logged
+        // whole or not at all, and SQLite writes are transactional.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Inner {
-    /// If the database file was deleted or replaced while open, switch to whatever is
-    /// at its path now, as a restart would: a new, empty database if it was deleted.
-    /// Otherwise writes would go to a file that is gone.
-    fn reopen_replaced_store(&mut self) {
-        let Some(path) = self.store.replaced().map(Path::to_path_buf) else { return };
-        let deleted = !path.exists();
-        let reopened = Store::open(&path).and_then(|store| Ok((store.states()?, store)));
-        let message = match reopened {
-            Ok((states, store)) => {
-                self.store = store;
-                self.states = states;
-                // Those reviews were in the old file.
-                self.answered.clear();
-                if let Err(e) = self.follow_parameters(false) {
-                    format!("The review database was replaced on disk, and its cards' memory couldn't be worked out again: {e}")
-                } else if deleted {
-                    "The review database was deleted, so a new one was started.".to_string()
-                } else {
-                    "The review database was replaced on disk, so it was opened again.".to_string()
-                }
-            }
-            Err(e) => format!("The review database was deleted or replaced and couldn't be opened again: {e}"),
-        };
-        self.store_notice = Some(CollectionWarning { path: relative(&self.root, &path), line: 0, message });
-    }
-
     /// Reads every file, and parses them only if one differs from the last load: a
     /// reload when nothing changed costs only the reading. Returns whether any changed.
     fn reload(&mut self) -> Result<bool> {
         let sources = self.read_sources()?;
         if self.sources.as_ref() == Some(&sources) {
+            drop(self.catch_up()?);
             self.carry_over_history()?;
             return Ok(false);
         }
 
+        // Should this fail partway, the next reload starts over.
+        self.sources = None;
         self.cards.clear();
         self.index.clear();
         self.deck_titles.clear();
@@ -1057,9 +1049,8 @@ impl Inner {
         self.warnings.clear();
         self.scripts = Scripts::default();
         self.load_note_types(&sources.note_types);
-        let parameters = self.scheduler.parameters().clone();
         self.load_settings_file(sources.settings.as_deref());
-        self.follow_parameters(parameters != *self.scheduler.parameters())?;
+        drop(self.catch_up()?);
         self.warn_about_stray_decks(&sources.strays);
         let cards_dir = self.root.join(CARDS_DIR);
         for (file, text) in &sources.decks {
@@ -1172,17 +1163,18 @@ impl Inner {
     /// Move history saved under a card's id from before media links were resolved for
     /// ids to the card's id now. Runs at every load, so decks written since are caught.
     fn carry_over_history(&mut self) -> Result<()> {
-        let moves: Vec<(String, String)> = self
-            .cards
+        self.move_history(&self.changed_ids())
+    }
+
+    /// The ids cards had from before media links were resolved for ids, each with the
+    /// card's id now.
+    fn changed_ids(&self) -> Vec<(String, String)> {
+        self.cards
             .iter()
             .filter_map(|c| Some((c.parsed.old_id.clone()?, c.parsed.id.clone())))
             // An old id that is another card's id now is that card's history.
             .filter(|(old, _)| !self.index.contains_key(old))
-            .collect();
-        if !moves.is_empty() && self.store.move_history(&moves)? > 0 {
-            self.states = self.store.states()?;
-        }
-        Ok(())
+            .collect()
     }
 
     /// Markdown files with cards outside `cards`, as from before decks moved there, are
@@ -1252,45 +1244,32 @@ impl Inner {
         }
     }
 
-    /// Bring the database's memory states in line with the parameters in use, working
-    /// them out again from the review log if they were found with others, and read
-    /// them again if `changed` since the last load, as another process may have done
-    /// that. Answers to undo are let go then, as they'd put back the old states.
-    fn follow_parameters(&mut self, changed: bool) -> Result<()> {
-        let key = parameters_key(self.scheduler.parameters());
-        // Before the key was kept, memories were worked out with FSRS-6's defaults.
-        let found_with = self.store.setting(MEMORY_PARAMETERS_KEY)?.unwrap_or(parameters_key(&fsrs::FSRS6_DEFAULT_PARAMETERS));
-        if found_with != key {
-            self.recalculate_memories()?;
-            self.store.set_setting(MEMORY_PARAMETERS_KEY, key)?;
+    /// Move the settings and reviews of a database from before the logs, if there is one,
+    /// to `amgi.toml` and a log.
+    fn move_old_database(&mut self) -> Result<()> {
+        if !self.root.join(DB_FILE).is_file() {
+            return Ok(());
         }
-        if changed || found_with != key {
-            self.states = self.store.states()?;
-            self.answered.clear();
+        let lock = Lock::take(&self.cache)?;
+        // It may have been moved while waiting.
+        let Some(old) = OldDatabase::open(&self.root, &self.cache)? else { return Ok(()) };
+        if let Some(text) = self.with_old_settings(&old)? {
+            fs::write(self.root.join(settings::FILE), text)?;
+            // The reviews are worked out with them.
+            drop(lock);
+            self.reload()?;
+            return self.move_old_database();
         }
+        old.carry_over(&self.changed_ids())?;
+        old.move_to_log(&self.root, &self.cache, &self.scheduler, self.rollover_secs)?;
+        drop(lock);
+        self.reload()?;
         Ok(())
     }
 
-    /// Every card's memory after each of its reviews, worked out again with the
-    /// scheduler's parameters, in the log and the card's state.
-    fn recalculate_memories(&mut self) -> Result<()> {
-        let (mut rows, mut cards) = (Vec::new(), Vec::new());
-        for (id, history) in self.store.histories()? {
-            let reviews: Vec<PastReview> = history.iter().map(|r| PastReview { rating: r.rating, elapsed: r.elapsed }).collect();
-            let memories = self.scheduler.memories(&reviews)?;
-            rows.extend(history.iter().map(|r| r.id).zip(memories.iter().copied()));
-            if let Some(&last) = memories.last() {
-                cards.push((id, last));
-            }
-        }
-        self.store.set_memories(&rows, &cards)?;
-        Ok(())
-    }
-
-    /// Settings the database kept before `amgi.toml` did go to the file, each unless
-    /// the file sets its own, and leave the database. A file with errors is left alone
-    /// until it's fixed.
-    fn move_settings_to_file(&mut self) -> Result<()> {
+    /// `amgi.toml` with the settings the database kept before it did, each unless the
+    /// file sets its own; `None` if there's nothing to add.
+    fn with_old_settings(&self, old: &OldDatabase) -> Result<Option<String>> {
         type Format = fn(f64) -> String;
         let moves: [(&str, &str, &str, Format); 6] = [
             (RETENTION_KEY, "study", "retention", |v| format!("{}", (v.clamp(0.7, 0.99) * 100.0).round() / 100.0)),
@@ -1302,12 +1281,12 @@ impl Inner {
         ];
         let mut found = Vec::new();
         for (db_key, table, key, format) in moves {
-            if let Some(value) = self.store.setting(db_key)? {
-                found.push((db_key, table, key, format(value)));
+            if let Some(value) = old.setting(db_key)? {
+                found.push((table, key, format(value)));
             }
         }
         if found.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let path = self.root.join(settings::FILE);
         let text = match fs::read_to_string(&path) {
@@ -1315,23 +1294,20 @@ impl Inner {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let Ok(config) = settings::Settings::parse(&text) else { return Ok(()) };
+        let config = settings::Settings::parse(&text).map_err(|message| AmgiError::Reviews {
+            message: format!("{} has a mistake to fix before the settings and reviews in {DB_FILE} can be moved: {message}", settings::FILE),
+        })?;
         let mut edited = text.clone();
-        for (_, table, key, value) in found.iter().filter(|(_, table, key, _)| !config.has(table, key)) {
+        for (table, key, value) in found.iter().filter(|(table, key, _)| !config.has(table, key)) {
             edited = settings::set(&edited, table, key, value);
         }
-        if edited != text {
-            // Should the edit not read back, the file is left as it was.
-            if settings::Settings::parse(&edited).is_err() {
-                return Ok(());
-            }
-            fs::write(&path, edited)?;
-            self.reload()?;
+        if edited == text {
+            return Ok(None);
         }
-        for (db_key, ..) in found {
-            self.store.remove_setting(db_key)?;
-        }
-        Ok(())
+        settings::Settings::parse(&edited).map_err(|message| AmgiError::Reviews {
+            message: format!("the settings in {DB_FILE} can't be moved to {}: {message}", settings::FILE),
+        })?;
+        Ok(Some(edited))
     }
 
     /// Every `note-types/Name.toml`, as note type `Name`.
@@ -1704,6 +1680,7 @@ impl Inner {
         if !self.index.contains_key(card_id) {
             return Err(AmgiError::UnknownCard { id: card_id.into() });
         }
+        let lock = self.catch_up()?;
         let prev = self.states.get(card_id).copied();
         let (memory, elapsed) = self.elapsed(prev.as_ref(), now);
         let outcome = self.scheduler.schedule(memory, elapsed, rating)?;
@@ -1715,11 +1692,52 @@ impl Inner {
                 elapsed.days,
             ),
         };
-        let (state, review_id) = self
-            .store
-            .record_review(card_id, now, rating, elapsed.days.into(), review_state, cap_taken(taken_ms), prev, outcome)?;
+        let review = LoggedReview {
+            reviewed_at: now,
+            rating,
+            elapsed_days: elapsed.days.into(),
+            memory: outcome.memory,
+            interval_secs: outcome.interval_secs,
+            was_new: prev.is_none(),
+            state: Some(review_state),
+            taken_ms: cap_taken(taken_ms),
+        };
+        let state = CardState {
+            memory: outcome.memory,
+            due: now + outcome.interval_secs,
+            last_review: now,
+            reps: prev.map_or(0, |p| p.reps) + 1,
+            lapses: prev.map_or(0, |p| p.lapses) + u32::from(prev.is_some() && rating == Rating::Again),
+            interval_secs: outcome.interval_secs,
+        };
+        let heads = self.store.heads(card_id)?;
+        let kind = log::Kind::Review {
+            card: card_id.to_string(),
+            after: heads.clone(),
+            review: log::Review {
+                rating,
+                days: elapsed.days,
+                stage: review.state,
+                interval: review.interval_secs,
+                ms: review.taken_ms,
+                tz: Some(self.utc_offset_secs as i32),
+                imported: false,
+            },
+        };
+        let (events, appended) = self.log_events(now, vec![(now, kind)])?;
+        let event = events.into_iter().next().expect("one was logged").id;
+        // The answer is saved: a cache that missed it is built again.
+        if self.store.record_review(&event, card_id, &review, &state, &appended).is_ok() {
+            self.revision = self.store.revision().ok();
+        }
+        drop(lock);
         self.states.insert(card_id.to_string(), state);
-        self.answered.push(Answered { card_id: card_id.to_string(), review_id, prev, suspended: false });
+        self.answered.push(Answered {
+            card_id: card_id.to_string(),
+            event,
+            before: Some(Before { state: prev, heads }),
+            suspended: false,
+        });
         let lapsed = state.lapses > prev.map_or(0, |p| p.lapses);
         if !lapsed || !leech_flagged(state.lapses, self.leech_threshold) {
             return Ok(None);
@@ -1735,16 +1753,17 @@ impl Inner {
     }
 
     fn undo_answer(&mut self, now: i64) -> Result<Option<StudyCard>> {
-        let Some(answered) = self.answered.pop() else { return Ok(None) };
-        let Answered { card_id, review_id, prev, suspended } = answered;
-        if let Err(e) = self.store.undo_review(&card_id, review_id, prev) {
-            self.answered.push(Answered { card_id, review_id, prev, suspended });
-            return Err(e.into());
+        if self.answered.is_empty() {
+            return Ok(None);
         }
-        match prev {
-            Some(state) => self.states.insert(card_id.clone(), state),
-            None => self.states.remove(&card_id),
-        };
+        let lock = self.catch_up()?;
+        let Some(answered) = self.answered.pop() else { return Ok(None) };
+        if let Err(e) = self.log_undo(&answered.event, &answered.card_id, answered.before.as_ref(), now) {
+            self.answered.push(answered);
+            return Err(e);
+        }
+        drop(lock);
+        let Answered { card_id, suspended, .. } = answered;
         if suspended && self.index.contains_key(&card_id) {
             self.set_suspended(std::slice::from_ref(&card_id), false)?;
         }
@@ -1924,9 +1943,7 @@ impl Inner {
         if old.len() == new.len() {
             let moves: Vec<(String, String)> =
                 old.into_iter().zip(new.iter().cloned()).filter(|(o, n)| o != n && !self.index.contains_key(o)).collect();
-            if !moves.is_empty() && self.store.move_history(&moves)? > 0 {
-                self.states = self.store.states()?;
-            }
+            self.move_history(&moves)?;
         }
         Ok(new)
     }
@@ -2145,9 +2162,7 @@ impl Inner {
                 imported.push((id.clone(), reviews, state));
             }
         }
-        self.store.import(&imported)?;
-        let reviewed_cards = imported.len() as u32;
-        self.states.extend(imported.into_iter().map(|(id, _, state)| (id, state)));
+        let reviewed_cards = self.import_histories(&imported)?;
         self.reload()?;
 
         // Every card written, once each: a package can hold the same card twice.
@@ -2258,13 +2273,6 @@ impl Inner {
     }
 }
 
-/// Parameters as a number the `setting` table can keep, to tell them apart.
-fn parameters_key(parameters: &[f32]) -> f64 {
-    let bits = parameters.iter().map(|p| p.to_bits().to_string()).collect::<Vec<_>>().join(",");
-    // 52 bits, exact as an f64.
-    (parser::stable_hash(&[&bits]) >> 12) as f64
-}
-
 /// A review's time as the log keeps it: up to `MAX_ANSWER_MS`.
 fn cap_taken(taken_ms: Option<u32>) -> Option<u32> {
     taken_ms.map(|ms| ms.min(MAX_ANSWER_MS))
@@ -2362,7 +2370,7 @@ fn unix_now() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const T0: i64 = 1_760_000_000;
@@ -2374,7 +2382,7 @@ mod tests {
     /// When cards in tests are added: `<!-- added: 2026-11-13T16:41:12Z -->`.
     const ADDED_AT: i64 = 1_794_588_072;
 
-    fn collection(files: &[(&str, &str)]) -> (PathBuf, CardCollection) {
+    pub(crate) fn collection(files: &[(&str, &str)]) -> (PathBuf, Arc<CardCollection>) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("amgi-test-{}-{n}", std::process::id()));
@@ -2386,7 +2394,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, body).unwrap();
         }
-        let c = CardCollection::with_store(dir.clone(), Store::open_in_memory().unwrap()).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let c = CardCollection::open(dir.to_string_lossy().into_owned()).unwrap();
         c.set_clock(ADDED_AT);
         (dir, c)
     }
@@ -2615,35 +2624,6 @@ mod tests {
         inner.states.insert(ids[1].clone(), state(later - 3 * DAY_SECS, later - 4 * DAY_SECS, DAY_SECS));
         assert_eq!(next(&inner, later + 4 * hour), ids[1]);
         drop(inner);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn database_deleted_or_replaced_while_open() {
-        let (dir, _) = collection(&[("a.md", "Q: 1\nA: one\n")]);
-        let c = CardCollection::open(dir.to_string_lossy().into_owned()).unwrap();
-        let db = dir.join(DB_FILE);
-        let id = c.cards(StudyScope::All)[0].id.clone();
-        c.answer(id.clone(), Rating::Good, None).unwrap();
-        let saved = dir.join("saved.sqlite");
-        fs::copy(&db, &saved).unwrap();
-        let reps = |c: &CardCollection| c.cards(StudyScope::All)[0].reps;
-        assert_eq!(reps(&c), 1);
-        assert!(c.warnings().is_empty());
-
-        // Deleted: a new database, as after a restart, and new reviews land in it.
-        fs::remove_file(&db).unwrap();
-        assert_eq!(reps(&c), 0);
-        assert!(c.warnings()[0].message.contains("deleted"));
-        c.answer(id.clone(), Rating::Good, None).unwrap();
-        assert_eq!(Store::open(&db).unwrap().reviews(&id).unwrap().len(), 1);
-
-        // Replaced, as by a sync or restore: its history is used.
-        c.answer(id.clone(), Rating::Good, None).unwrap();
-        assert_eq!(reps(&c), 2);
-        fs::rename(&saved, &db).unwrap();
-        assert_eq!(reps(&c), 1);
-        assert!(c.warnings()[0].message.contains("replaced"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2998,26 +2978,6 @@ mod tests {
         let (before, logged) = memory(&inner);
         assert_eq!(before, logged);
         let due = inner.states[&id].due;
-        // Worked out from the log, they're as reviewing found them.
-        inner.recalculate_memories().unwrap();
-        inner.states = inner.store.states().unwrap();
-        let (again, _) = memory(&inner);
-        assert!((again.stability - before.stability).abs() < 1e-3 && (again.difficulty - before.difficulty).abs() < 1e-3, "{again:?} != {before:?}");
-        assert!((again.stability_fast - before.stability_fast).abs() < 1e-3, "{again:?} != {before:?}");
-
-        // A collection last worked out with FSRS-6's defaults, from before the key was
-        // kept, moves to FSRS-7's when it's loaded.
-        let fsrs6 = Scheduler::new(fsrs::FSRS6_DEFAULT_PARAMETERS.to_vec(), 0.9).unwrap();
-        let current = std::mem::replace(&mut inner.scheduler, fsrs6);
-        inner.recalculate_memories().unwrap();
-        inner.scheduler = current;
-        inner.store.remove_setting(MEMORY_PARAMETERS_KEY).unwrap();
-        inner.states = inner.store.states().unwrap();
-        assert_eq!(memory(&inner).0.stability_fast, memory(&inner).0.stability);
-        inner.follow_parameters(false).unwrap();
-        let (moved, logged) = memory(&inner);
-        assert!((moved.stability - before.stability).abs() < 1e-3, "{moved:?} != {before:?}");
-        assert_eq!(moved, logged);
         drop(inner);
 
         let mut fitted = scheduler::default_parameters();
@@ -3028,7 +2988,6 @@ mod tests {
         assert!(after.stability > before.stability + 0.5, "{after:?} vs {before:?}");
         assert_eq!(after, logged);
         assert_eq!(inner.states[&id].due, due);
-        assert_eq!(inner.store.setting(MEMORY_PARAMETERS_KEY).unwrap(), Some(parameters_key(&fitted)));
         drop(inner);
 
         // A mistake elsewhere in the file keeps them, as does one that isn't TOML.
@@ -3096,33 +3055,35 @@ mod tests {
 
     #[test]
     fn settings_move_to_file() {
-        let (dir, c) = collection(&[("a.md", "Q: 1\nA: 1\n")]);
-        let reopen = |c: CardCollection| {
-            let store = c.inner.into_inner().unwrap().store;
-            CardCollection::with_store(dir.clone(), store).unwrap()
-        };
+        let (dir, _) = collection(&[("a.md", "Q: 1\nA: 1\n")]);
+        let open = || CardCollection::open(dir.to_string_lossy().into_owned());
         let file = || fs::read_to_string(dir.join(settings::FILE)).unwrap_or_default();
-        let db = |c: &CardCollection, key| c.lock().store.setting(key).unwrap();
+        // An old database with these settings, without reviews.
+        let old = |saved: &[(&str, f64)]| {
+            let conn = old_database::tests::empty(&dir.join(DB_FILE));
+            for (key, value) in saved {
+                conn.execute("INSERT INTO setting (key, value) VALUES (?1, ?2)", rusqlite::params![key, value]).unwrap();
+            }
+        };
         // Without any in the database, nothing is written, and the defaults hold.
-        let c = reopen(c);
+        old(&[]);
+        let c = open().unwrap();
         assert_eq!(file(), "");
+        assert!(!dir.join(DB_FILE).exists() && dir.join(".amgi.sqlite.migrated").exists());
         assert_eq!((c.desired_retention(), c.rollover_hour(), c.reviews_per_day()), (0.9, 4, None));
         assert_eq!((c.leech_threshold(), c.suspends_leeches()), (DEFAULT_LEECH_THRESHOLD, false));
 
-        // Those in the database go to the file, beside what's there, and leave the database.
+        // Those in the database go to the file, beside what's there.
         fs::write(dir.join(settings::FILE), "[lint]\ntags = false\n\n[[new.rule]]\ncards = \"a\"\nper-day = 1\n").unwrap();
-        let saved = [
+        old(&[
             (RETENTION_KEY, f64::from(0.85_f32)),
             (ROLLOVER_HOUR_KEY, 3.0),
             (NEW_PER_DAY_KEY, 7.0),
             (REVIEWS_PER_DAY_KEY, 150.0),
             (LEECH_THRESHOLD_KEY, 5.0),
             (LEECH_SUSPEND_KEY, 1.0),
-        ];
-        for (key, value) in saved {
-            c.lock().store.set_setting(key, value).unwrap();
-        }
-        let c = reopen(c);
+        ]);
+        let c = open().unwrap();
         assert_eq!(
             file(),
             "[lint]\ntags = false\n\n[new]\nper-day = 7\n\n[[new.rule]]\ncards = \"a\"\nper-day = 1\n\n\
@@ -3131,20 +3092,17 @@ mod tests {
         assert_eq!((c.desired_retention(), c.rollover_hour(), c.reviews_per_day()), (0.85, 3, Some(150)));
         let new_per_day = c.lock().new_per_day;
         assert_eq!((new_per_day, c.leech_threshold(), c.suspends_leeches()), (7, 5, true));
-        assert!(saved.iter().all(|(key, _)| db(&c, key).is_none()));
 
-        // The file's own settings win, and the database's are dropped.
-        c.lock().store.set_setting(NEW_PER_DAY_KEY, 9.0).unwrap();
-        let c = reopen(c);
-        let new_per_day = c.lock().new_per_day;
-        assert_eq!((new_per_day, db(&c, NEW_PER_DAY_KEY)), (7, None));
-        // A file with errors is left alone, and the setting kept for later.
+        // The file's own settings win.
+        old(&[(NEW_PER_DAY_KEY, 9.0)]);
+        assert_eq!(open().unwrap().lock().new_per_day, 7);
+        // A file with errors has to be fixed first.
         fs::write(dir.join(settings::FILE), "[new\n").unwrap();
-        c.lock().store.set_setting(NEW_PER_DAY_KEY, 9.0).unwrap();
-        let c = reopen(c);
-        assert_eq!((file().as_str(), db(&c, NEW_PER_DAY_KEY)), ("[new\n", Some(9.0)));
-        assert_eq!(c.warnings().len(), 1);
-        drop(c);
+        old(&[(NEW_PER_DAY_KEY, 9.0)]);
+        let error = open().err().unwrap().to_string();
+        assert!(error.contains("amgi.toml has a mistake"), "{error}");
+        assert_eq!(file(), "[new\n");
+        assert!(dir.join(DB_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3328,17 +3286,17 @@ mod tests {
         assert_ne!(id, old);
         // Reviewed by a version that hashed links as written.
         inner.answer(&id, Rating::Good, None, T0).unwrap();
-        inner.store.move_history(&[(id.clone(), old.clone())]).unwrap();
+        inner.move_history(&[(id.clone(), old.clone())]).unwrap();
         // And since then under the new id, before the old history moved over.
         inner.answer(&id, Rating::Good, None, T0 + DAY_SECS).unwrap();
-        inner.states = inner.store.states().unwrap();
+        assert_eq!((inner.states[&old].reps, inner.states[&id].reps), (1, 1));
 
-        // Loading merges both, keeping the latest state.
+        // Loading merges both.
         inner.reload().unwrap();
         let moved = |inner: &Inner| {
             assert!(!inner.states.contains_key(&old));
             assert!(inner.store.reviews(&old).unwrap().is_empty());
-            assert_eq!(inner.states[&id].last_review, T0 + DAY_SECS);
+            assert_eq!((inner.states[&id].last_review, inner.states[&id].reps), (T0 + DAY_SECS, 2));
             assert_eq!(inner.store.reviews(&id).unwrap().len(), 2);
         };
         moved(&inner);
@@ -3382,7 +3340,7 @@ mod tests {
         assert_eq!(names, ["Default", "Default 2", "Lang", "Lang/Verbs"]);
         let state = inner.states[&id];
         assert_eq!((state.reps, state.last_review, state.due), (2, T0 + DAY_SECS, T0 + 4 * DAY_SECS));
-        assert_eq!(inner.store.state(&id).unwrap(), Some(state));
+        assert_eq!(inner.store.states().unwrap()[&id], state);
         drop(inner);
 
         // Importing again keeps the history already here and says so.
@@ -3528,7 +3486,7 @@ mod tests {
         // Due on the card's day in Anki (day 5), not 3 days after its last review as logged.
         // Due on Anki's day 5, whole days after the last review.
         assert_eq!((state.reps, state.last_review, state.due), (2, 1_700_086_400, 1_700_086_400 + 4 * DAY_SECS));
-        assert_eq!(inner.store.state(&card.parsed.id).unwrap(), Some(state));
+        assert_eq!(inner.store.states().unwrap()[&card.parsed.id], state);
         drop(inner);
 
         // Importing again keeps the history already here and says so.

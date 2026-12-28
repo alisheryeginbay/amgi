@@ -20,7 +20,7 @@ C: The capital of [France] is [Paris|city].
 ```
 
 A collection is a folder of Markdown files, one deck each. Edit them in any editor and
-keep them in git; review history lives beside them in `.amgi.sqlite`.
+keep them in git; review history lives beside them in `reviews/`.
 
 - Images, sounds, math, code, and notes with fields that make several cards each
 - `amgi` to search, check and see your stats; `amgi --help` for more

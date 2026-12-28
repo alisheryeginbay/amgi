@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::scheduler::Scheduler;
 use crate::store::{LogEntry, LoggedReview};
-use crate::{CardCollection, DAY_SECS};
+use crate::DAY_SECS;
 
 const T0: i64 = 1_798_448_400;
 const HOUR: i64 = 3600;
@@ -16,6 +16,10 @@ fn temp_dir() -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn read_all(root: &Path) -> Result<Logs, ReadError> {
+    read(root, files(root)?.keys())
 }
 
 fn id(s: &str) -> EventId {
@@ -97,11 +101,11 @@ fn events_read_back_from_monthly_files() {
     fs::write(folder.join(".hidden.jsonl"), "no").unwrap();
     fs::write(dir.join("reviews/README.md"), "no").unwrap();
 
-    let logs = read(&dir).unwrap();
+    let logs = read_all(&dir).unwrap();
     assert!(logs.warnings.is_empty(), "{:?}", logs.warnings);
     assert_eq!(logs.events, written.into_iter().map(|e| (e.id.clone(), e)).collect());
     fs::remove_dir_all(&dir).unwrap();
-    assert!(read(&dir).unwrap().events.is_empty());
+    assert!(read_all(&dir).unwrap().events.is_empty());
 }
 
 #[test]
@@ -113,13 +117,13 @@ fn a_log_cut_anywhere_loses_only_its_last_line() {
     let last_line = whole_lines(&whole[..whole.len() - 1]);
     for cut in (0..=14).chain(last_line..whole.len()) {
         fs::write(&path, &whole[..cut]).unwrap();
-        let logs = read(&dir).unwrap();
+        let logs = read_all(&dir).unwrap();
         assert!(logs.warnings.is_empty());
         let kept = if cut < last_line { 0 } else { first.len() - 1 };
         assert_eq!(logs.events.len(), kept, "cut at {cut}");
         // Writing goes on as if the half line had never been.
         Writer::new(&dir, "mac", kept as u64).append(T0, vec![(T0, first[0].kind.clone())]).unwrap();
-        let logs = read(&dir).unwrap();
+        let logs = read_all(&dir).unwrap();
         assert!(logs.warnings.is_empty(), "cut at {cut}: {:?}", logs.warnings);
         assert_eq!(logs.events.len(), kept + 1);
         assert!(fs::read_to_string(&path).unwrap().starts_with("{\"amgi-log\":1}\n"));
@@ -135,7 +139,7 @@ fn damaged_lines_are_reported_and_newer_logs_refused() {
     let file = folder.join("2026-12.jsonl");
     let undo = r#"{"n":1,"at":5,"t":"undo","event":"mac:0"}"#;
     fs::write(&file, format!("{{\"amgi-log\":1}}\nnonsense\n\n{undo}\n{{\"n\":2,\"at\":5,\"t\":\"dance\"}}\n")).unwrap();
-    let logs = read(&dir).unwrap();
+    let logs = read_all(&dir).unwrap();
     assert_eq!(logs.events.len(), 1);
     assert_eq!(logs.warnings.iter().map(|w| (w.path.as_str(), w.line)).collect::<Vec<_>>(), [
         ("reviews/mac/2026-12.jsonl", 2),
@@ -148,14 +152,14 @@ fn damaged_lines_are_reported_and_newer_logs_refused() {
     for (a, b) in [(undo, &*other), (&*other, undo)] {
         fs::write(&file, format!("{a}\n")).unwrap();
         fs::write(folder.join("copy.jsonl"), format!("{b}\n")).unwrap();
-        let logs = read(&dir).unwrap();
+        let logs = read_all(&dir).unwrap();
         assert_eq!((logs.events.len(), logs.warnings.len()), (1, 1));
         kept.push(logs.events);
     }
     assert_eq!(kept[0], kept[1]);
 
     fs::write(&file, "{\"amgi-log\":2}\n").unwrap();
-    assert!(matches!(read(&dir), Err(ReadError::Newer)));
+    assert!(matches!(read_all(&dir), Err(ReadError::Newer)));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -291,64 +295,16 @@ fn a_clock_set_back_keeps_a_devices_order() {
 }
 
 /// Pseudo-random numbers, the same on every run.
-struct Random(u64);
+pub(crate) struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         // SplitMix64.
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         (z ^ (z >> 31)) % n
-    }
-
-    fn rating(&mut self) -> Rating {
-        Rating::ALL[self.below(4) as usize]
-    }
-}
-
-/// On one device, a log gives exactly what the database has now.
-#[test]
-fn one_device_schedules_as_the_database_does() {
-    for seed in 0..12 {
-        let mut random = Random(seed);
-        let dir = temp_dir();
-        fs::create_dir_all(dir.join("cards")).unwrap();
-        fs::write(dir.join("cards/a.md"), "Q: one\nA: 1\n\nQ: two\nA: 2\n\nQ: three\nA: 3\n").unwrap();
-        let c = CardCollection::open(dir.to_string_lossy().into_owned()).unwrap();
-        let tz = 5 * 3600;
-        c.set_utc_offset(tz);
-        let cards: Vec<String> = c.lock().cards.iter().map(|c| c.parsed.id.clone()).collect();
-        let mut writer = Writer::new(&dir, "mac", 0);
-        let mut answered = Vec::new();
-        let mut now = T0;
-        for _ in 0..40 {
-            now += [60, 700, 5 * HOUR, DAY_SECS, 9 * DAY_SECS][random.below(5) as usize];
-            let mut inner = c.lock();
-            if random.below(5) == 0 {
-                inner.undo_answer(now).unwrap();
-                if let Some(event) = answered.pop() {
-                    writer.append(now, vec![(now, Kind::Undo { event })]).unwrap();
-                }
-                continue;
-            }
-            let card = cards[random.below(3) as usize].clone();
-            let after = histories(&read(&dir).unwrap().events).remove(&card).unwrap_or_default().heads;
-            inner.answer(&card, random.rating(), Some(1000), now).unwrap();
-            let r = *inner.store.reviews(&card).unwrap().last().unwrap();
-            let review = Review { rating: r.rating, days: r.elapsed_days as u32, stage: r.state, interval: r.interval_secs, ms: r.taken_ms, tz: Some(tz), imported: false };
-            answered.push(writer.append(now, vec![(now, Kind::Review { card, after, review })]).unwrap().remove(0).id);
-        }
-        let inner = c.lock();
-        let from_log = replay(&read(&dir).unwrap().events, &inner.scheduler, inner.rollover_secs).unwrap();
-        assert_eq!(from_log.len(), inner.states.len());
-        for (card, history) in &from_log {
-            assert_eq!(history.state.as_ref(), inner.states.get(card), "seed {seed}");
-            assert_eq!(reviews(history), inner.store.reviews(card).unwrap(), "seed {seed}");
-        }
-        drop(inner);
-        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -412,7 +368,7 @@ fn devices_agree_however_logs_arrive() {
                 }
                 _ => {
                     let interval = (1 + random.below(50) as i64) * DAY_SECS;
-                    let review = Review { rating: random.rating(), interval, ..good(0) };
+                    let review = Review { rating: Rating::ALL[random.below(4) as usize], interval, ..good(0) };
                     device.last = Some(device.log(at, Kind::Review { card: card.into(), after, review }));
                 }
             }
@@ -454,7 +410,7 @@ fn devices_agree_however_logs_arrive() {
                 fs::write(folder.join(name), part.iter().map(|e| e.line()).collect::<String>()).unwrap();
             }
         }
-        let logs = read(&dir).unwrap();
+        let logs = read_all(&dir).unwrap();
         assert!(logs.warnings.is_empty());
         assert_eq!(histories(&logs.events), merged, "seed {seed}");
         fs::remove_dir_all(dir).unwrap();
@@ -487,7 +443,7 @@ fn log_speed() {
     }
     Writer::new(&dir, "mac", 0).append(T0, list).unwrap();
     let start = std::time::Instant::now();
-    let logs = read(&dir).unwrap();
+    let logs = read_all(&dir).unwrap();
     let read_in = start.elapsed();
     assert_eq!(histories(&logs.events).len(), 5000);
     println!("100,000 reviews of 5,000 cards: read in {read_in:?}, replayed in {:?}", start.elapsed() - read_in);
