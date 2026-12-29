@@ -639,8 +639,23 @@ impl CardCollection {
     /// are moved to one.
     #[uniffi::constructor]
     pub fn open(root: String) -> Result<Arc<Self>> {
-        let root = PathBuf::from(root);
-        let cache = sync::cache_folder(&root)?;
+        Self::open_with(PathBuf::from(root), &sync::data_folder()?)
+    }
+
+    /// Open the collection at `root` as `open` does, keeping this device's cache of it
+    /// in `data_folder`, made if needed, rather than in amgi's folder in Application
+    /// Support. For an app whose sandbox puts that elsewhere, as on iOS: the folder
+    /// should stay between launches and not be backed up or synced, since the cache
+    /// holds this device's name.
+    #[uniffi::constructor]
+    pub fn open_in(root: String, data_folder: String) -> Result<Arc<Self>> {
+        Self::open_with(PathBuf::from(root), Path::new(&data_folder))
+    }
+}
+
+impl CardCollection {
+    fn open_with(root: PathBuf, data: &Path) -> Result<Arc<Self>> {
+        let cache = sync::cache_folder(data, &root)?;
         let store = {
             let _lock = Lock::take(&cache)?;
             sync::open_cache(&cache)?
@@ -678,7 +693,10 @@ impl CardCollection {
         fs::create_dir_all(inner.root.join(REVIEWS_DIR))?;
         Ok(Arc::new(CardCollection { inner: Mutex::new(inner) }))
     }
+}
 
+#[uniffi::export]
+impl CardCollection {
     /// Re-read all Markdown files. Call after files change on disk. Returns whether
     /// any changed; if none did, the cards are left as they were.
     pub fn reload(&self) -> Result<bool> {

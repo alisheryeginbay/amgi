@@ -48,8 +48,9 @@ build="$(git rev-list --count HEAD)"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/Amgi" "$app/Contents/MacOS/Amgi"
-# `Bundle.resources` (AmgiApp.swift) finds them here; SwiftPM's `Bundle.module` wouldn't.
-cp -R "$bin/Amgi_Amgi.bundle" "$app/Contents/Resources/"
+# `Bundle.resources` (AmgiApp.swift) and `Bundle.kitResources` (AmgiKit's WebHost.swift)
+# find them here; SwiftPM's `Bundle.module` wouldn't.
+cp -R "$bin/Amgi_Amgi.bundle" "$bin/Amgi_AmgiKit.bundle" "$app/Contents/Resources/"
 # Drop debug symbols, which also name the object files they came from.
 strip -S -x "$app/Contents/MacOS/Amgi"
 

@@ -1,19 +1,23 @@
-import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// The one web view the cards show in, kept for the life of the app so the page never
 /// reloads. Swift owns the state and sends it to the
 /// page; the page sends back what the user did.
 @MainActor
-final class WebHost: NSObject {
-    let webView: AmgiWebView
+public final class WebHost: NSObject {
+    public let webView: AmgiWebView
     /// Called for everything the page sends except `ready`.
-    var onMessage: (WebMessage) -> Void = { _ in }
+    public var onMessage: (WebMessage) -> Void = { _ in }
 
     /// The open collection, served at `amgi://collection/`.
-    var collectionRoot: URL? {
+    public var collectionRoot: URL? {
         get { schemeHandler.collectionRoot }
         set { schemeHandler.collectionRoot = newValue }
     }
@@ -26,7 +30,9 @@ final class WebHost: NSObject {
     private var sentFonts: [String]?
     private var sentStudy: StudyPayload?
 
-    override init() {
+    /// `fontsRoot` is the folder of downloaded font packs, served at `amgi://fonts/`.
+    public init(fontsRoot: URL? = nil) {
+        schemeHandler.fontsRoot = fontsRoot
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(schemeHandler, forURLScheme: SchemeHandler.scheme)
         // Card sounds play when a card appears, without a click first.
@@ -37,15 +43,28 @@ final class WebHost: NSObject {
         configuration.userContentController.add(WeakMessageHandler(self), name: "amgi")
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.allowsMagnification = false
         webView.allowsBackForwardNavigationGestures = false
         // Transparent, so the window's background shows through as behind native views.
+        #if os(macOS)
+        webView.allowsMagnification = false
         webView.setValue(false, forKey: "drawsBackground")
+        #else
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        // The phone layout fills the screen and keeps clear of the notch and home
+        // indicator itself, and scrolls the card itself.
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        #endif
         webView.underPageBackgroundColor = .clear
         #if DEBUG
         webView.isInspectable = true
         #endif
+        #if os(macOS)
         monitorStudyKeys()
+        #endif
         load()
     }
 
@@ -61,19 +80,22 @@ final class WebHost: NSObject {
     }
 
     /// Send the parts of `state` the page doesn't have yet.
-    func apply(_ state: WebState) {
+    public func apply(_ state: WebState) {
         self.state = state
         guard ready else { return }
         send("environment", state.environment, &sentEnvironment)
         send("fonts", state.fonts, &sentFonts)
         send("study", state.study, &sentStudy)
+        #if os(macOS)
         // A card that asks for its answer takes the keyboard, for its typing box.
         if state.study.card?.typed != nil, !state.study.revealed,
            let window = webView.window, window.firstResponder !== webView {
             window.makeFirstResponder(webView)
         }
+        #endif
     }
 
+    #if os(macOS)
     /// Study keys reach the card wherever focus is, such as a header button clicked last.
     /// Text being typed and the page's own key handling are left alone.
     /// The answer keys come from the config file.
@@ -104,9 +126,10 @@ final class WebHost: NSObject {
             return forwarded ? nil : event
         }
     }
+    #endif
 
     /// A command for the page, such as `replay`.
-    func command(_ name: String) {
+    public func command(_ name: String) {
         guard ready else { return }
         webView.callAsyncJavaScript("window.amgi.command(name)", arguments: ["name": name], in: nil, in: .page)
     }
@@ -147,43 +170,52 @@ final class WebHost: NSObject {
 }
 
 extension WebHost: WKNavigationDelegate, WKUIDelegate {
-    func webView(
+    public func webView(
         _ webView: WKWebView,
         decidePolicyFor action: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
         // Links in cards open in the browser; the page itself never navigates away.
         if action.navigationType == .linkActivated, let url = action.request.url {
-            NSWorkspace.shared.open(url)
+            openExternally(url)
             decisionHandler(.cancel)
         } else {
             decisionHandler(.allow)
         }
     }
 
-    func webView(
+    public func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for action: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = action.request.url { NSWorkspace.shared.open(url) }
+        if let url = action.request.url { openExternally(url) }
         return nil
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         load()
     }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         #if DEBUG
         print("Web page failed to load:", error)
         #endif
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         #if DEBUG
         print("Web page failed:", error)
+        #endif
+    }
+
+    /// In the browser.
+    private func openExternally(_ url: URL) {
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
+        #else
+        UIApplication.shared.open(url)
         #endif
     }
 }
@@ -201,8 +233,9 @@ private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-/// The web view, with a context menu that keeps only text actions.
-final class AmgiWebView: WKWebView {
+/// The web view, with a context menu that keeps only text actions on the Mac.
+public final class AmgiWebView: WKWebView {
+    #if os(macOS)
     private static let kept: Set<String> = {
         var kept: Set<String> = [
             "WKMenuItemIdentifierCopy", "WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink",
@@ -215,7 +248,7 @@ final class AmgiWebView: WKWebView {
         return kept
     }()
 
-    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+    override public func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         for item in menu.items.reversed() where !item.isSeparatorItem && !Self.kept.contains(item.identifier?.rawValue ?? "") {
             menu.removeItem(item)
         }
@@ -228,21 +261,7 @@ final class AmgiWebView: WKWebView {
         if menu.items.last?.isSeparatorItem == true { menu.removeItem(at: menu.items.count - 1) }
         super.willOpenMenu(menu, with: event)
     }
-}
-
-/// A menu item that runs a closure.
-final class ActionMenuItem: NSMenuItem {
-    private let handler: () -> Void
-
-    init(_ title: String, keyEquivalent: String = "", handler: @escaping () -> Void) {
-        self.handler = handler
-        super.init(title: title, action: #selector(run), keyEquivalent: keyEquivalent)
-        target = self
-    }
-
-    required init(coder: NSCoder) { fatalError("not used") }
-
-    @objc private func run() { handler() }
+    #endif
 }
 
 /// Serves `amgi://app/…` from the bundled page, `amgi://collection/…` from the open
@@ -254,7 +273,8 @@ private final class SchemeHandler: NSObject, WKURLSchemeHandler {
     static let pageURL = URL(string: "amgi://app/index.html")!
 
     var collectionRoot: URL?
-    private let pageRoot = Bundle.resources.url(forResource: "Web", withExtension: nil)
+    var fontsRoot: URL?
+    private let pageRoot = Bundle.kitResources.url(forResource: "Web", withExtension: nil)
     /// Tasks still running; WebKit forbids answering one it has stopped.
     private var running: Set<ObjectIdentifier> = []
 
@@ -264,7 +284,7 @@ private final class SchemeHandler: NSObject, WKURLSchemeHandler {
         let request = task.request
         let root = switch request.url?.host() {
         case "collection": collectionRoot
-        case "fonts": FontPacks.root
+        case "fonts": fontsRoot
         default: pageRoot
         }
         Task {
@@ -371,19 +391,53 @@ private final class SchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
-/// Shows the shared web view in the detail column.
-struct WebContent: NSViewRepresentable {
+/// Shows the shared web view, sending it `state` whenever the view updates.
+public struct WebContent {
     let host: WebHost
     let state: WebState
 
-    func makeNSView(context: Context) -> AmgiWebView {
+    public init(host: WebHost, state: WebState) {
+        self.host = host
+        self.state = state
+    }
+}
+
+#if os(macOS)
+extension WebContent: NSViewRepresentable {
+    public func makeNSView(context: Context) -> AmgiWebView {
         host.apply(state)
         return host.webView
     }
 
-    func updateNSView(_ view: AmgiWebView, context: Context) {
+    public func updateNSView(_ view: AmgiWebView, context: Context) {
         host.apply(state)
     }
+}
+#else
+extension WebContent: UIViewRepresentable {
+    public func makeUIView(context: Context) -> AmgiWebView {
+        host.apply(state)
+        return host.webView
+    }
+
+    public func updateUIView(_ view: AmgiWebView, context: Context) {
+        host.apply(state)
+    }
+}
+#endif
+
+extension Bundle {
+    /// AmgiKit's resources: the web page. Amgi.app keeps them in Contents/Resources, where
+    /// SwiftPM's `Bundle.module` doesn't look: it checks the app's top folder and the
+    /// folder it was built in, so it only finds them on the Mac that built the app.
+    /// Elsewhere, as in an iPhone app, `Bundle.module` finds them.
+    static let kitResources: Bundle = {
+        if let url = Bundle.main.resourceURL?.appending(path: "Amgi_AmgiKit.bundle"),
+           let bundle = Bundle(url: url) {
+            return bundle
+        }
+        return .module
+    }()
 }
 
 private extension String {

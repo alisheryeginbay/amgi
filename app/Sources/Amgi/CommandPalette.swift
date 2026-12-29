@@ -1,4 +1,5 @@
 import AmgiCore
+import AmgiKit
 import AppKit
 
 /// Something the command palette can do.

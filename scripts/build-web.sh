@@ -9,7 +9,7 @@ cd "$root/web"
 [[ -d node_modules ]] || bun install --frozen-lockfile
 bun run build
 
-out="$root/app/Sources/Amgi/Web"
+out="$root/app/Sources/AmgiKit/Web"
 rm -rf "$out"
 cp -R dist "$out"
-echo "Web panes built; copied to app/Sources/Amgi/Web."
+echo "Web panes built; copied to app/Sources/AmgiKit/Web."

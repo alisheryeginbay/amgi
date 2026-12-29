@@ -1,0 +1,19 @@
+# Included by project.yml when generated with AMGI_KIT=YES: AmgiKit from the Mac app's
+# package, and the Rust core built for iOS by scripts/build-core-ios.sh.
+packages:
+  AmgiKit:
+    path: ../app
+
+targets:
+  Amgi:
+    dependencies:
+      - package: AmgiKit
+        product: AmgiKit
+      # A static library, so linked and not embedded.
+      - framework: ../target/ios/AmgiCore.xcframework
+        embed: false
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) AMGI_KIT
+        # The core is built for Apple silicon simulators only.
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

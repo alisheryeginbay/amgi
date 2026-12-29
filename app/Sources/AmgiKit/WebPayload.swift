@@ -5,29 +5,47 @@ import Foundation
 
 /// Everything the page shows, read from the model. Parts are compared with what was
 /// sent last, and only changed ones are encoded and sent again.
-struct WebState {
+public struct WebState {
     var environment: EnvironmentPayload
     /// Stylesheets of the CJK font packs installed, as `amgi://fonts/` URLs.
     var fonts: [String]
     var study: StudyPayload
 }
 
-struct EnvironmentPayload: Encodable, Equatable {
+/// Where the page runs. The iPhone gets the page's phone layout, its own buttons, and
+/// the fields only that layout reads; the Mac draws its buttons natively.
+public enum WebPlatform: String, Encodable, Sendable {
+    case mac
+    case ios
+
+    public static var current: WebPlatform {
+        #if os(iOS)
+        .ios
+        #else
+        .mac
+        #endif
+    }
+}
+
+public struct EnvironmentPayload: Encodable, Equatable {
     /// The Mac's first CJK language: `ko`, `ja`, `zh-hans` or `zh-hant`. Chinese, Japanese
     /// and Korean share Han characters but draw some differently, and cards don't say
     /// their language, so this picks the forms. Left out of the JSON when there is none.
     let han: String?
     /// The keys that rate Again, Hard, Good and Easy, lowercase.
     let answerKeys: [String]
+    /// Left out on the Mac, whose page is as before.
+    let platform: WebPlatform?
 
     static func current(answerKeys: AnswerKeys) -> EnvironmentPayload {
         EnvironmentPayload(
             han: preferredHan,
-            answerKeys: answerKeys.ordered
+            answerKeys: answerKeys.ordered,
+            platform: WebPlatform.current == .ios ? .ios : nil
         )
     }
 
-    static var preferredHan: String? {
+    public static var preferredHan: String? {
         Locale.preferredLanguages.lazy.compactMap { tag -> String? in
             let tag = tag.lowercased()
             if tag.hasPrefix("ja") { return "ja" }
@@ -55,12 +73,14 @@ struct StudyPayload: Encodable, Equatable {
     let remaining: UInt32
     /// The last answer made its card a leech.
     let leech: LeechNotice?
+    /// The phone layout's own buttons and counts; `nil` on the Mac, which leaves them out.
+    let phone: PhoneExtras?
 
-    enum CodingKeys: CodingKey { case card, revealed, autoplay, instant, progress, preview, reviewed, remaining, leech }
+    enum CodingKeys: CodingKey { case card, revealed, autoplay, instant, progress, preview, reviewed, remaining, leech, canUndo, counts }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(card.map(CardPayload.init), forKey: .card)
+        try c.encode(card.map { CardPayload($0, intervals: phone != nil) }, forKey: .card)
         try c.encode(revealed, forKey: .revealed)
         try c.encode(autoplay, forKey: .autoplay)
         try c.encode(instant, forKey: .instant)
@@ -69,15 +89,32 @@ struct StudyPayload: Encodable, Equatable {
         try c.encode(reviewed, forKey: .reviewed)
         try c.encode(remaining, forKey: .remaining)
         try c.encode(leech, forKey: .leech)
+        if let phone {
+            try c.encode(phone.canUndo, forKey: .canUndo)
+            try c.encode(phone.counts, forKey: .counts)
+        }
     }
+}
+
+/// What only the phone layout reads: whether Undo is enabled, and today's counts.
+struct PhoneExtras: Encodable, Equatable {
+    let canUndo: Bool
+    let counts: StudyCounts
+}
+
+/// Cards left today by where they come from, as the Mac's header counts them.
+struct StudyCounts: Encodable, Equatable {
+    let due: UInt32
+    let learning: UInt32
+    let new: UInt32
 }
 
 /// A card that the last answer made a leech; `id` is new for each, so the same
 /// count twice still shows.
-struct LeechNotice: Encodable, Equatable {
-    let id: Int
-    let lapses: UInt32
-    let suspended: Bool
+public struct LeechNotice: Encodable, Equatable {
+    public let id: Int
+    public let lapses: UInt32
+    public let suspended: Bool
 }
 
 /// A card to study.
@@ -95,8 +132,10 @@ struct CardPayload: Encodable {
     let typed: String?
     let typedField: String?
     let typedHint: String?
+    /// Again, Hard, Good and Easy's next intervals, for the phone's rating buttons.
+    let intervals: [String]?
 
-    init(_ card: StudyCard) {
+    init(_ card: StudyCard, intervals withIntervals: Bool) {
         id = card.id
         deck = card.deck
         tags = card.tags
@@ -109,6 +148,7 @@ struct CardPayload: Encodable {
         typed = card.typed
         typedField = card.typedField
         typedHint = card.typedHint
+        intervals = withIntervals ? card.intervals.map { formatInterval(seconds: $0) } : nil
     }
 }
 
@@ -132,12 +172,16 @@ private extension CardKind {
 }
 
 /// What a pane sends back.
-enum WebMessage {
+public enum WebMessage {
     case ready
     case reveal(StudyInput)
     case answer(Rating, StudyInput)
     /// Leave a preview.
     case done
+    /// Take back the last answer; only the phone layout sends it.
+    case undo
+    /// Suspend the card with this id, if it's still the one on screen; phone only.
+    case suspend(String)
 
     init?(_ body: Any) {
         guard let body = body as? [String: Any], let type = body["type"] as? String else { return nil }
@@ -146,6 +190,10 @@ enum WebMessage {
         case "ready": self = .ready
         case "reveal": self = .reveal(input)
         case "done": self = .done
+        case "undo": self = .undo
+        case "suspend":
+            guard let card = body["card"] as? String else { return nil }
+            self = .suspend(card)
         case "answer":
             guard let n = body["rating"] as? Int, Rating.allCases.indices.contains(n - 1) else { return nil }
             self = .answer(Rating.allCases[n - 1], input)

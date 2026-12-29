@@ -7,6 +7,12 @@
     else delete document.documentElement.dataset.han;
   });
 
+  // `ios` turns on the phone layout, in `app.css` and the study components.
+  $effect(() => {
+    if (app.environment.platform === "ios") document.documentElement.dataset.platform = "ios";
+    else delete document.documentElement.dataset.platform;
+  });
+
   // CJK font packs arrive as they finish downloading. One that arrives while CJK text
   // shows waits for the next card, so text never changes font while it's being read. Linked before the page updates, the new text starts in the new font.
   const CJK = /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u;

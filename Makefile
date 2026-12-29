@@ -8,7 +8,7 @@
 # PROFILE=debug builds the Rust core without optimizations (faster to compile).
 
 PROFILE ?= release
-WEB_OUT := app/Sources/Amgi/Web/index.html
+WEB_OUT := app/Sources/AmgiKit/Web/index.html
 WEB_SRC := $(shell find web/src -type f) web/index.html web/vite.config.ts \
 	web/svelte.config.js web/tsconfig.json web/node_modules/.installed
 

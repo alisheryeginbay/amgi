@@ -133,6 +133,49 @@ button {
   text-decoration: none;
 }
 
-.markdown a:hover {
-  text-decoration: underline;
+/* Only under a pointer: a touch would leave it underlined. */
+@media (hover: hover) {
+  .markdown a:hover {
+    text-decoration: underline;
+  }
+}
+
+/* The iPhone, as the host says in `Environment.platform` (`App.svelte` sets the
+   attribute). The page fills the screen edge to edge (`viewport-fit=cover`) and keeps
+   its controls clear of the notch and home indicator. Text follows the reader's text
+   size: `-apple-system-body` is 17px at the default size. */
+:root[data-platform="ios"] {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  /* The top bar's and the answer buttons' heights. */
+  --bar-height: 44px;
+  --controls-height: 56px;
+  /* Behind the cards, as the Mac's window (`Theme.panel`); the host's view should match. */
+  --window-background: #fcfcfc;
+
+  font-size: 17px;
+  font: -apple-system-body;
+  --font-body: 1rem;
+  --font-subhead: 0.88rem;
+  --font-callout: 0.8rem;
+  --font-title: 1.3rem;
+  --font-card: 1.25rem;
+
+  /* A double tap doesn't zoom, so quick taps act at once; pinching still does. */
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-platform="ios"] {
+    --window-background: #212121;
+  }
+}
+
+:root[data-platform="ios"] body {
+  background: var(--window-background);
+  cursor: auto;
 }

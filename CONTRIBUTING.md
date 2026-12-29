@@ -6,9 +6,11 @@
   `CardCollection` API, exported through [UniFFI](https://mozilla.github.io/uniffi-rs/)
 - `cli/`: the `amgi` command, built on the core
 - `app/`: SwiftUI macOS app (Swift package): the window, its header, menus and settings
+  in `Sources/Amgi`; studying, which an iPhone app can share, in `Sources/AmgiKit`
 - `web/`: the study page in [Svelte](https://svelte.dev), shown in a web view. The app
   sends it the card and the page sends back what you do;
   cards' images and sounds are served from the collection at `amgi://collection/`.
+- `ios/`: the iPhone app, for studying the collection in iCloud Drive (see `ios/README.md`)
 - `examples/`: a sample collection, its decks in `examples/cards/`
 - `docs/sync.md`: how reviews are logged so that devices can sync them
 
@@ -29,12 +31,22 @@ compiles the app icon, `app/Amgi.icon` (open it in Icon Composer to change it). 
 builds the core without optimizations. If you open `app/Package.swift` in Xcode, run
 `make build` first after changing `core/` or `web/`.
 
+`scripts/build-core-ios.sh [debug|release]` builds the core for an iOS app: the static
+library for iPhone, the simulator and the Mac in `target/ios/AmgiCore.xcframework`, and its
+Swift bindings in `target/ios/amgi_core.swift`. It needs
+`rustup target add aarch64-apple-ios aarch64-apple-ios-sim` and Xcode, and leaves the Mac
+app's build as it is.
+
 `make` and `make dev` run the app as **Amgi Dev**, with a violet flower in the Dock and
 menu bar, so it isn't mistaken for an installed Amgi.app. Its settings, including the
 folder it last opened, are kept apart from the app's, but review history lives in the
 collection folder, so give it a copy of your decks rather than the ones you study.
 
 Debug builds can be inspected with Safari's Web Inspector (Develop ▸ your Mac ▸ Amgi Dev).
+
+`cd web && bun --bun vite` serves the page alone, for a browser, with sample cards in place
+of the app's, in the iPhone's layout; `web/src/dev/host.ts` lists the query parameters, such
+as `?platform=mac` and `?safe`.
 
 ## Generated files
 

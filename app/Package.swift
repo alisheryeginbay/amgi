@@ -16,7 +16,12 @@ let devInfoPlist = URL(fileURLWithPath: #filePath)
 
 let package = Package(
     name: "Amgi",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v26), .iOS(.v26)],
+    products: [
+        .executable(name: "Amgi", targets: ["Amgi"]),
+        // What an iPhone app shares with the Mac's: studying a collection in the web view.
+        .library(name: "AmgiKit", targets: ["AmgiKit"]),
+    ],
     targets: [
         // C module exposing the UniFFI header; the generated Swift imports it as `amgi_coreFFI`.
         .target(name: "amgi_coreFFI"),
@@ -25,16 +30,24 @@ let package = Package(
             name: "AmgiCore",
             dependencies: ["amgi_coreFFI"],
             swiftSettings: [.swiftLanguageMode(.v5)],
-            linkerSettings: [.unsafeFlags([coreLibrary])]
+            // The Mac links the library build-core.sh makes; the iPhone app links the
+            // XCFramework from build-core-ios.sh itself (ios/amgikit.yml).
+            linkerSettings: [.unsafeFlags([coreLibrary], .when(platforms: [.macOS]))]
         ),
-        // `Web` holds the Svelte panes, built by `scripts/build-web.sh`; `Emoji.tsv` the emoji
-        // picker's data, written by `scripts/build-emoji.py`; `Amgi.svg` the welcome screen's
-        // handwriting, written by `scripts/readme-svg.mjs`; `AmgiDev.icns` the dev build's
-        // violet icon, written by `scripts/build-dev-icon.sh`.
+        // Studying, for macOS and iOS alike: the session, the web view and its page. `Web`
+        // holds the Svelte panes, built by `scripts/build-web.sh`.
+        .target(
+            name: "AmgiKit",
+            dependencies: ["AmgiCore"],
+            resources: [.copy("Web")]
+        ),
+        // The Mac app. `Amgi.svg` is the welcome screen's handwriting, written by
+        // `scripts/readme-svg.mjs`; `AmgiDev.icns` the dev build's violet icon, written by
+        // `scripts/build-dev-icon.sh`.
         .executableTarget(
             name: "Amgi",
-            dependencies: ["AmgiCore"],
-            resources: [.copy("Web"), .copy("Amgi.svg"), .copy("AmgiDev.icns")],
+            dependencies: ["AmgiCore", "AmgiKit"],
+            resources: [.copy("Amgi.svg"), .copy("AmgiDev.icns")],
             linkerSettings: [
                 .unsafeFlags(
                     ["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", devInfoPlist],

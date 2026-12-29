@@ -88,7 +88,7 @@ let isDevBuild = Bundle.main.bundleIdentifier == nil
 let appName = isDevBuild ? "Amgi Dev" : "Amgi"
 
 extension Bundle {
-    /// The app's own resources (the web page and artwork). Amgi.app keeps them in
+    /// The Mac app's own resources, its artwork; the web page is AmgiKit's. Amgi.app keeps them in
     /// Contents/Resources, where SwiftPM's `Bundle.module` doesn't look: it checks the
     /// app's top folder and the folder it was built in, so it only finds them on the
     /// Mac that built the app. The dev build falls back to `Bundle.module`.

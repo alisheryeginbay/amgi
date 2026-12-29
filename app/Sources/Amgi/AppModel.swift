@@ -1,50 +1,36 @@
 import AmgiCore
+import AmgiKit
 import AppKit
 import Carbon.HIToolbox
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DeckName: Equatable {
-    let name: String
-    let title: String
-    /// The note type most of its notes have, offered first for adding to it.
-    let noteType: String?
-}
-
 @Observable
 @MainActor
 final class AppModel {
-    private static let folderKey = "collectionPath"
     private static let quickAddShortcutKey = "quickAddShortcut"
     private static let ankiConnectKey = "ankiConnect"
     /// The port AnkiConnect listens on, which Yomitan and other tools try by default.
     static let ankiConnectPort: UInt16 = 8765
 
-    private(set) var folder: URL?
+    /// The open folder and the card being studied, which an iPhone shares.
+    let session: StudySession
+
+    var folder: URL? { session.folder }
     /// Deck names and titles, for adding cards to them.
-    private(set) var deckNames: [DeckName] = []
+    var deckNames: [DeckName] { session.deckNames }
     /// The note types in the collection's `note-types` folder, by name.
-    private(set) var noteTypes: [NoteTypeInfo] = []
-    private(set) var warnings: [CollectionWarning] = []
-    private(set) var today = TodayStats(reviewed: 0, newStudied: 0, newAvailable: 0, dueAvailable: 0, learning: 0, studySecs: 0, secsLeft: nil)
-    /// The card being studied, and whether its answer shows.
-    private(set) var study: StudyState = .none {
-        didSet { timer.show(previewing ? nil : study.card?.id) }
-    }
+    var noteTypes: [NoteTypeInfo] { session.noteTypes }
+    var warnings: [CollectionWarning] { session.warnings }
+    var today: TodayStats { session.today }
     /// Whether the card showing is a preview, from `amgi preview` or Yomitan's "View
     /// note": it can be flipped but not answered, and Done goes back to studying.
-    private(set) var previewing = false
-    /// What last showed an answer or rated a card, for whether the change animates.
-    private(set) var studyInput: StudyInput = .pointer
-    var current: StudyCard? { study.card }
-    var revealed: Bool { study.revealed }
+    var previewing: Bool { session.previewing }
+    var current: StudyCard? { session.current }
+    var revealed: Bool { session.revealed }
     /// Whether an answer given since the folder opened can be taken back with ⌘Z.
-    private(set) var canUndoAnswer = false
-    /// The last answer made its card a leech; shown beside the next card.
-    private(set) var leechNotice: LeechNotice?
-    /// Leeches noted since launch, so each notice gets an id the page hasn't seen.
-    private var leechCount = 0
+    var canUndoAnswer: Bool { session.canUndoAnswer }
     private(set) var importing = false
     /// The card the Card Info window shows, kept current as cards are studied or edited.
     private(set) var infoCard: CardInfo?
@@ -57,17 +43,17 @@ final class AppModel {
     /// Set by the main window and the menu bar item, either of which may be all that's
     /// open; a preview brings the main window up.
     @ObservationIgnored var openMainWindow: () -> Void = {}
-    var errorMessage: String?
+    var errorMessage: String? {
+        get { session.errorMessage }
+        set { session.errorMessage = newValue }
+    }
     var importSummary: ImportSummary?
     /// The keys that rate a shown answer, from `~/.config/amgi/config.toml`.
-    private(set) var answerKeys = AnswerKeys(again: "1", hard: "2", good: "3", easy: "4")
-    /// The last error in that file, so it's shown once rather than every time the app
-    /// comes to the front.
-    @ObservationIgnored private var configError: String?
+    var answerKeys: AnswerKeys { session.answerKeys }
 
     /// Target probability of recalling a card when it comes due, from the open
     /// collection's `amgi.toml`.
-    private(set) var desiredRetention: Double = 0.9
+    var desiredRetention: Double { session.desiredRetention }
 
     /// Whether ⌥⌘N opens Add Card from any app.
     var quickAddShortcut: Bool = UserDefaults.standard.object(forKey: AppModel.quickAddShortcutKey) as? Bool ?? true {
@@ -89,32 +75,34 @@ final class AppModel {
     /// Why AnkiConnect isn't answering although it's on, such as its port being taken.
     private(set) var ankiConnectError: String?
 
-    private var collection: CardCollection?
+    private var collection: CardCollection? { session.collection }
     /// The web view the cards show in.
-    let web = WebHost()
+    var web: WebHost { session.web }
     /// CJK fonts for card text, downloaded when the collection first uses them.
     let fonts = FontPacks()
     /// The header's More button, which its menu opens under.
     @ObservationIgnored weak var moreMenuAnchor: NSView?
-    /// Times the card being studied.
-    @ObservationIgnored private let timer = StudyTimer()
+    /// Pauses the study timer while nobody can be studying.
+    @ObservationIgnored private let timerPauses: StudyTimerPauses
     @ObservationIgnored private var keyMonitor: Any?
-    @ObservationIgnored private var countsTimer: Timer?
     @ObservationIgnored private let quickAdd = QuickAddPanel()
     @ObservationIgnored private let commandPalette = CommandPalette()
     @ObservationIgnored private var quickAddHotKey: GlobalHotKey?
     @ObservationIgnored private var ankiConnectServer: AnkiConnectServer?
 
     init() {
-        timer.view = web.webView
-        web.onMessage = { [weak self] in self?.handle($0) }
-        loadConfig()
-        monitorReviewShortcuts()
-        refreshCountsPeriodically()
-        registerQuickAddShortcut()
-        if let path = UserDefaults.standard.string(forKey: Self.folderKey) {
-            open(URL(fileURLWithPath: path))
+        session = StudySession(web: WebHost(fontsRoot: FontPacks.root))
+        timerPauses = StudyTimerPauses(session.timer)
+        timerPauses.view = session.web.webView
+        session.collectionChanged = { [weak self] in self?.restartAnkiConnect() }
+        session.refreshed = { [weak self] collection in
+            guard let self else { return }
+            fonts.fetch(for: collection.scripts(), han: EnvironmentPayload.preferredHan)
+            loadCardInfo()
         }
+        monitorReviewShortcuts()
+        registerQuickAddShortcut()
+        session.reopenLastFolder()
         AppDelegate.onOpenURL = { [weak self] in self?.openURL($0) }
     }
 
@@ -147,18 +135,12 @@ final class AppModel {
             errorMessage = "That card isn't in the deck files any more."
             return
         }
-        previewing = true
-        studyInput = .key
-        study = .question(card)
+        session.showPreview(card)
     }
 
     /// Leave a preview for the next card to study.
     func endPreview() {
-        guard previewing else { return }
-        previewing = false
-        studyInput = .key
-        study = .none
-        loadNext()
+        session.endPreview()
     }
 
     private func showMain() {
@@ -167,31 +149,17 @@ final class AppModel {
     }
 
     /// Due cards, with reviews capped by the daily limit, which decks share.
-    var totalDue: UInt32 { today.dueAvailable }
-    /// Cards answered Again and not yet passed, waiting to come back or back already.
-    var totalLearning: UInt32 { today.learning }
+    var totalDue: UInt32 { session.totalDue }
     /// Due and learning cards, which the menu bar counts.
-    var totalDueAndLearning: UInt32 { totalDue + totalLearning }
+    var totalDueAndLearning: UInt32 { session.totalDueAndLearning }
+    /// Cards answered Again and not yet passed, waiting to come back or back already.
+    var totalLearning: UInt32 { session.totalLearning }
     /// Cards still to study today: due, learning and new.
-    var totalLeft: UInt32 { totalDue + totalLearning + today.newAvailable }
-
-    /// "3 due · 2 learning · 5 new · about 8 min", leaving out learning when there is
-    /// none, and the time left until there are timed reviews to estimate it from.
-    var studyCounts: String {
-        [
-            "\(totalDue) due",
-            totalLearning > 0 ? "\(totalLearning) learning" : nil,
-            "\(today.newAvailable) new",
-            timeLeft.map { "about \($0)" },
-        ].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    /// About how long the cards left today will take, such as "8 min"; `nil` when none
-    /// are left or there's nothing to estimate it from.
-    var timeLeft: String? {
-        guard totalLeft > 0, let secs = today.secsLeft else { return nil }
-        return formatStudyTime(seconds: max(secs, 60))
-    }
+    var totalLeft: UInt32 { session.totalLeft }
+    /// "3 due · 2 learning · 5 new · about 8 min".
+    var studyCounts: String { session.studyCounts }
+    /// About how long the cards left today will take, such as "8 min".
+    var timeLeft: String? { session.timeLeft }
 
     func chooseFolder() {
         let panel = NSOpenPanel()
@@ -205,35 +173,13 @@ final class AppModel {
     }
 
     func open(_ url: URL) {
-        perform {
-            let collection = try CardCollection.open(root: url.path)
-            collection.setUtcOffset(seconds: Int32(TimeZone.current.secondsFromGMT()))
-            self.collection = collection
-            self.canUndoAnswer = false
-            self.leechNotice = nil
-            self.folder = url
-            web.collectionRoot = url
-            UserDefaults.standard.set(url.path, forKey: Self.folderKey)
-        }
-        restartAnkiConnect()
-        refresh()
+        session.open(url)
     }
 
     /// Close the collection and go back to the welcome screen, which stays on next launch.
     func closeFolder() {
         guard folder != nil, !importing else { return }
-        collection = nil
-        restartAnkiConnect()
-        folder = nil
-        web.collectionRoot = nil
-        UserDefaults.standard.removeObject(forKey: Self.folderKey)
-        deckNames = []
-        noteTypes = []
-        warnings = []
-        today = TodayStats(reviewed: 0, newStudied: 0, newAvailable: 0, dueAvailable: 0, learning: 0, studySecs: 0, secsLeft: nil)
-        study = .none
-        timer.reset()
-        canUndoAnswer = false
+        session.closeFolder()
         infoCard = nil
         infoCardID = nil
     }
@@ -263,57 +209,11 @@ final class AppModel {
 
     /// Re-read the Markdown files and update counts. Keeps the current card if it still exists.
     func reload() {
-        loadConfig()
-        perform { _ = try collection?.reload() }
-        refresh()
-    }
-
-    /// Read the config file again. A broken file keeps the keys already in use.
-    private func loadConfig() {
-        do {
-            let config = try AmgiCore.loadConfig()
-            update(\.answerKeys, config.keys)
-            configError = nil
-        } catch {
-            let message = error.localizedDescription
-            if message != configError { errorMessage = message }
-            configError = message
-        }
+        session.reload()
     }
 
     func refresh() {
-        guard let collection else { return }
-        // Only changed values are assigned, so views that read the rest are left alone:
-        // a reload when the app comes to the front usually changes nothing.
-        perform {
-            update(\.deckNames, try collection.decks().map { DeckName(name: $0.name, title: $0.title, noteType: $0.noteType) })
-            update(\.noteTypes, collection.noteTypes())
-            update(\.today, try collection.today(scope: .all))
-            update(\.warnings, collection.warnings())
-            update(\.desiredRetention, Double(collection.desiredRetention()))
-        }
-        fonts.fetch(for: collection.scripts(), han: EnvironmentPayload.preferredHan)
-        loadCardInfo()
-        if previewing {
-            refreshPreview()
-            return
-        }
-        // `amgi.toml` may have changed the schedule, so a revealed card's intervals too.
-        if current == nil || !revealed { loadNext() } else { refreshIntervals() }
-    }
-
-    /// Cards come due, and the study day rolls over, while the app is in the background:
-    /// keep the menu bar's counts current without touching the card being studied.
-    private func refreshCountsPeriodically() {
-        countsTimer = Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshCounts() }
-        }
-        countsTimer?.tolerance = 60
-    }
-
-    private func refreshCounts() {
-        guard let collection else { return }
-        perform { update(\.today, try collection.today(scope: .all)) }
+        session.refresh()
     }
 
     func showCardInfo(id: String) {
@@ -335,21 +235,7 @@ final class AppModel {
     /// What the page shows. Read while rendering the window, so any change here updates
     /// the page.
     func webState(autoplay: Bool, progress: Bool) -> WebState {
-        WebState(
-            environment: .current(answerKeys: answerKeys),
-            fonts: fonts.stylesheets,
-            study: StudyPayload(
-                card: current,
-                revealed: revealed,
-                autoplay: autoplay,
-                instant: studyInput == .key,
-                progress: progress,
-                preview: previewing,
-                reviewed: today.reviewed,
-                remaining: totalLeft,
-                leech: leechNotice
-            )
-        )
+        session.webState(autoplay: autoplay, progress: progress, fonts: fonts.stylesheets)
     }
 
     /// ⌘S suspends the card being studied, ⌘Z takes back the last answer and ⌘I shows
@@ -389,11 +275,7 @@ final class AppModel {
 
     /// Tags the card being studied `#suspended` in its file, and brings up the next one.
     func suspendCurrent() {
-        guard let collection, let card = current else { return }
-        perform { _ = try collection.setSuspended(cardIds: [card.id], suspended: true) }
-        previewing = false
-        study = .none
-        refresh()
+        session.suspendCurrent()
     }
 
     /// The review header's More menu, opened under its button.
@@ -430,80 +312,17 @@ final class AppModel {
     }
 
     func reveal(via input: StudyInput) {
-        guard case .question(let card) = study else { return }
-        studyInput = input
-        withAnimation(input.animation) { study = .answer(card) }
+        session.reveal(via: input)
     }
 
     func answer(_ rating: Rating, via input: StudyInput) {
-        guard let collection, !previewing, case .answer(let card) = study else { return }
-        studyInput = input
-        let taken = timer.answer(card.id)
-        withAnimation(input.animation) {
-            var leech: Leech?
-            perform { leech = try collection.answer(cardId: card.id, rating: rating, takenMs: taken) }
-            leechNotice = leech.map {
-                leechCount += 1
-                return LeechNotice(id: leechCount, lapses: $0.lapses, suspended: $0.suspended)
-            }
-            canUndoAnswer = collection.canUndoAnswer()
-            study = .none
-            refresh()
-        }
+        session.answer(rating, via: input)
     }
 
     /// Take back the last answer and show that card again with its answer, ready to
-    /// be rated anew. Answers can be undone one after another, latest first.
+    /// be rated anew; a beep when there's none to take back.
     func undoAnswer() {
-        guard let collection, canUndoAnswer else {
-            NSSound.beep()
-            return
-        }
-        var card: StudyCard?
-        perform { card = try collection.undoAnswer() }
-        canUndoAnswer = collection.canUndoAnswer()
-        leechNotice = nil
-        timer.undo(card?.id)
-        previewing = false
-        // A card no longer in its file can't be shown, so the next one comes up instead.
-        study = card.map(StudyState.answer) ?? .none
-        refresh()
-    }
-
-    private func handle(_ message: WebMessage) {
-        switch message {
-        case .reveal(let input): reveal(via: input)
-        case .answer(let rating, let input): answer(rating, via: input)
-        case .done: endPreview()
-        case .ready: break
-        }
-    }
-
-    func loadNext() {
-        guard let collection else { return }
-        perform {
-            update(\.study, try collection.nextCard(scope: .all).map(StudyState.question) ?? .none)
-        }
-    }
-
-    /// The previewed card as its file now has it, keeping its side; a card edited out
-    /// of its file ends the preview.
-    private func refreshPreview() {
-        guard let collection, let card = current else { return }
-        var now: StudyCard?
-        perform { now = try collection.previewCard(cardId: card.id) }
-        guard let now else { return endPreview() }
-        update(\.study, revealed ? .answer(now) : .question(now))
-    }
-
-    /// Recompute the answer button intervals of the card on screen, keeping it revealed.
-    private func refreshIntervals() {
-        guard let collection, let card = current else { return }
-        perform {
-            if let next = try collection.nextCard(scope: .all), next.id == card.id {
-                update(\.study, revealed ? .answer(next) : .question(next))
-            }
-        }
+        if !session.undoAnswer() { NSSound.beep() }
     }
 
     // MARK: Adding cards
@@ -599,11 +418,7 @@ final class AppModel {
     }
 
     private func perform(_ body: () throws -> Void) {
-        do {
-            try body()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        session.perform(body)
     }
 }
 
@@ -629,55 +444,6 @@ extension ImportSummary {
     }
 }
 
-extension Rating: CaseIterable, Identifiable {
-    public static var allCases: [Rating] { [.again, .hard, .good, .easy] }
-    public var id: Self { self }
-
-    var label: String {
-        switch self {
-        case .again: "Again"
-        case .hard: "Hard"
-        case .good: "Good"
-        case .easy: "Easy"
-        }
-    }
-
-    var index: Int { Self.allCases.firstIndex(of: self)! }
-}
-
-extension AnswerKeys {
-    /// Again, Hard, Good and Easy's keys, in that order.
-    var ordered: [String] { [again, hard, good, easy] }
-}
-
-/// The card being studied: its question, or its answer too.
-enum StudyState: Equatable {
-    case none
-    case question(StudyCard)
-    case answer(StudyCard)
-
-    var card: StudyCard? {
-        switch self {
-        case .none: nil
-        case .question(let card), .answer(let card): card
-        }
-    }
-
-    var revealed: Bool {
-        if case .answer = self { true } else { false }
-    }
-}
-
-/// What showed an answer or rated a card. Study keys are pressed hundreds of times a
-/// session, so what they change shows at once; a click animates.
-enum StudyInput: String {
-    case key
-    case pointer
-
-    var animation: Animation? {
-        self == .pointer ? .smooth(duration: 0.25) : nil
-    }
-}
 
 /// Passes on what the AnkiConnect server did, from its threads to the app.
 private final class AnkiConnectEvents: AnkiConnectDelegate, @unchecked Sendable {

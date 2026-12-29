@@ -1,7 +1,7 @@
 # Syncing reviews between devices
 
 Status: Amgi keeps reviews in logs, as described here. The iPhone app and its iCloud folder
-are still a proposal.
+are being built, in `ios/`.
 
 Amgi should let one person study the same collection on a Mac and an iPhone, offline on
 either, and end up with every review and one schedule. The files travel by iCloud Drive;
@@ -234,6 +234,15 @@ older build. After studying, that loses the reviews since; the cache has much th
 - It reads and writes through `NSFileCoordinator`, and reads every version of a log that
   iCloud reports a conflict for.
 - iOS decides when to sync, so another device's reviews can take a while to show.
+- Without iCloud Drive, it opens a folder picked in Files instead, kept as a bookmark.
+- `icloud_placeholders` lists the files under the collection that iCloud has yet to
+  download, from the `.name.icloud` placeholders left in their place.
+- The cache goes where the app says, with `CardCollection.open_in`: in Application
+  Support, kept out of backups, as a backup restored on a second iPhone would otherwise
+  write under the first one's name. A collection in the app's own container goes by its
+  path within it, as the container moves on updates.
+
+The folder side is `ios/AmgiFolder`; building and installing the app is in `ios/README.md`.
 
 Git stays useful for deck history and as a backup, now with the reviews in it. Its data
 should be outside iCloud, which can corrupt a repository by syncing its parts separately:

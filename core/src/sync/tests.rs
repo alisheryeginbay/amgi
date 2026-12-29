@@ -417,3 +417,36 @@ fn an_import_on_two_devices_counts_once() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// An app can keep the cache where its sandbox lets it, and it's the same each time.
+#[test]
+fn a_cache_can_go_in_a_folder_of_the_apps() {
+    let (dir, _) = collection(&[DECK]);
+    let data = dir.join("app-data");
+    let card = {
+        let c = CardCollection::open_in(dir.to_string_lossy().into_owned(), data.to_string_lossy().into_owned()).unwrap();
+        let card = ids(&c)[0].clone();
+        answer(&c, &card, Rating::Good, T0);
+        card
+    };
+    let caches: Vec<_> = fs::read_dir(data.join("collections")).unwrap().collect();
+    assert_eq!(caches.len(), 1);
+    let c = CardCollection::open_in(dir.to_string_lossy().into_owned(), data.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(c.lock().states[&card].reps, 1);
+    assert_eq!(fs::read_dir(data.join("collections")).unwrap().count(), 1);
+    assert_eq!(devices(&dir).len(), 1);
+}
+
+/// Files iCloud has yet to download are named by the paths they'll have.
+#[test]
+fn placeholders_name_the_files_to_come() {
+    let (dir, _) = collection(&[DECK]);
+    fs::create_dir_all(dir.join("reviews/phone-000001")).unwrap();
+    fs::write(dir.join("reviews/phone-000001/.2027-01.jsonl.icloud"), "").unwrap();
+    fs::write(dir.join("cards/.b.md.icloud"), "").unwrap();
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join(".git/.c.icloud"), "").unwrap();
+    fs::write(dir.join("cards/.icloud"), "").unwrap();
+    let found = icloud_placeholders(dir.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(found, ["cards/b.md", "reviews/phone-000001/2027-01.jsonl"]);
+}

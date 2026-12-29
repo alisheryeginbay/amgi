@@ -1,0 +1,6 @@
+// Signing for the iPhone app. The one place the team is set.
+
+// The owner's Apple developer team.
+DEVELOPMENT_TEAM = 84QSJK68P2
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development

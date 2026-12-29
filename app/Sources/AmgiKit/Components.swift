@@ -1,11 +1,11 @@
 /// Last path component of a deck name: `science/physics` → `physics`.
-func deckTitle(_ name: String) -> String {
+public func deckTitle(_ name: String) -> String {
     name.split(separator: "/").last.map(String.init) ?? name
 }
 
 /// Time spent studying, rounded to what matters at its size: "45 s", "23 min", "1 h 5 min".
 /// `amgi stats` writes it the same way.
-func formatStudyTime(seconds: UInt32) -> String {
+public func formatStudyTime(seconds: UInt32) -> String {
     if seconds < 60 { return "\(seconds) s" }
     let minutes = (Int(seconds) + 30) / 60
     if minutes < 60 { return "\(minutes) min" }

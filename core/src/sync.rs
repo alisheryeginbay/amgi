@@ -22,18 +22,38 @@ impl From<ReadError> for AmgiError {
 
 /// This device's folder for the cache of the collection at `root`, made if needed. It
 /// goes by the collection's path, so a copy of a collection has a cache, and with it a
-/// log, of its own.
-pub fn cache_folder(root: &Path) -> Result<PathBuf> {
+/// log, of its own. `data` is where amgi keeps its own data, `data_folder()` unless the
+/// app chose another.
+pub fn cache_folder(data: &Path, root: &Path) -> Result<PathBuf> {
     let path = fs::canonicalize(root)?;
-    let name = format!("{:016x}", parser::stable_hash(&[&path.to_string_lossy()]));
-    let folder = data_folder()?.join("collections").join(name);
+    let name = format!("{:016x}", parser::stable_hash(&[&cache_key(&path)]));
+    let folder = data.join("collections").join(name);
     fs::create_dir_all(&folder)?;
     Ok(folder)
 }
 
-/// Where amgi keeps its own data on this device.
+/// What names the collection at the canonical `path` for its cache.
+#[cfg(not(target_os = "ios"))]
+fn cache_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// On iOS the app's own container, and so a collection kept in it, may be at another
+/// path after an update, so such a collection goes by its path within the container.
+/// Elsewhere, as in the iCloud container, the path is kept.
+#[cfg(target_os = "ios")]
+fn cache_key(path: &Path) -> String {
+    let home = std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok());
+    match home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(inside) => format!("~/{}", inside.to_string_lossy()),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Where amgi keeps its own data on this device. On iOS `HOME` is the app's container,
+/// so this is inside its sandbox.
 #[cfg(not(test))]
-fn data_folder() -> Result<PathBuf> {
+pub fn data_folder() -> Result<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = || var("HOME").ok_or_else(|| AmgiError::Io { message: "HOME isn't set".into() });
     if cfg!(target_vendor = "apple") {
@@ -45,8 +65,38 @@ fn data_folder() -> Result<PathBuf> {
 
 /// Tests keep theirs with their collections, away from the real ones.
 #[cfg(test)]
-fn data_folder() -> Result<PathBuf> {
+pub fn data_folder() -> Result<PathBuf> {
     Ok(std::env::temp_dir().join(format!("amgi-test-data-{}", std::process::id())))
+}
+
+/// Files in the collection at `root` that iCloud hasn't downloaded yet, by the paths
+/// they will have, such as `reviews/mac-7f3a9c/2027-01.jsonl`. iCloud leaves a
+/// placeholder, `.2027-01.jsonl.icloud`, in a file's place until it arrives. An app
+/// should open or reload the collection once none are left under `reviews/`, or cards
+/// studied elsewhere would look new. Hidden folders, such as `.git`, aren't looked in.
+#[uniffi::export]
+pub fn icloud_placeholders(root: String) -> Result<Vec<String>> {
+    fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() {
+                if !name.starts_with('.') {
+                    walk(root, &entry.path(), found)?;
+                }
+            } else if let Some(original) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".icloud"))
+                && !original.is_empty()
+            {
+                found.push(crate::relative(root, &dir.join(original)));
+            }
+        }
+        Ok(())
+    }
+    let root = PathBuf::from(root);
+    let mut found = Vec::new();
+    walk(&root, &root, &mut found)?;
+    found.sort();
+    Ok(found)
 }
 
 /// Held while reading the logs into the cache or writing to them, so that the app and

@@ -7,10 +7,13 @@
   import { onDestroy, untrack } from "svelte";
   import { cubicOut } from "svelte/easing";
   import Flashcard from "./Flashcard.svelte";
+  import PhoneBar from "./PhoneBar.svelte";
+  import PhoneControls from "./PhoneControls.svelte";
   import Icon from "../components/Icon.svelte";
   import { app, commands, post } from "../lib/app.svelte";
   import { player } from "../lib/audio.svelte";
   import { imageSources, soundSources } from "../lib/markdown";
+  import { countsLine, isPhone, tapShowsAnswer } from "../lib/phone";
   import type { LeechNotice, StudyCard, StudyState } from "../lib/types";
 
   // A new card waits for its images, so it shows whole instead of growing as they
@@ -67,6 +70,26 @@
   const progress = $derived(total > 0 ? reviewed / total : 0);
   const preview = $derived(shown?.preview ?? false);
   const showProgress = $derived((shown?.progress ?? true) && !preview);
+
+  /** On an iPhone the page draws the controls the Mac's window has: see `Environment.platform`. */
+  const phone = $derived(isPhone(app.environment));
+  const counts = $derived(countsLine(shown?.counts, shown?.remaining ?? 0));
+  const hasSounds = $derived(card ? soundSources(card.front, card.path).length + soundSources(card.back, card.path).length > 0 : false);
+
+  /** On the phone, a tap on the card shows its answer, as Show Answer does. */
+  function tapCard(event: MouseEvent) {
+    if (!card || revealed || pending) return;
+    if (!tapShowsAnswer(event.target as Element | null, getSelection()?.toString() ?? "")) return;
+    post({ type: "reveal", via: "pointer" });
+  }
+
+  // WebKit on iOS shows `:active` on a tap only with a touch listener on the page.
+  $effect(() => {
+    if (!phone) return;
+    const none = () => {};
+    document.addEventListener("touchstart", none, { passive: true });
+    return () => document.removeEventListener("touchstart", none);
+  });
 
   // A leech is noted beside the next card's stage for a few seconds, once: the app
   // keeps sending it until the next answer, so a notice that has faded stays gone.
@@ -194,7 +217,11 @@
 
 <svelte:window {onkeydown} />
 
-<main bind:this={scroller}>
+{#if phone}
+  <PhoneBar {counts} canUndo={shown?.canUndo ?? false} card={card?.id ?? null} sounds={hasSounds} onreplay={replay} />
+{/if}
+
+<main bind:this={scroller} class:phone>
   {#if card}
     <div class="pile">
       {#if showProgress}
@@ -230,7 +257,9 @@
       </div>
       {/if}
       <!-- The sheet stays put while what's on it is dealt anew, so it never blinks. -->
-      <div class="sheet">
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <!-- A shortcut for the phone's Show Answer button, which is the one to reach by other means. -->
+      <div class="sheet" onclick={phone ? tapCard : undefined}>
         {#key deal}
           <div class="stage" in:dealIn>
             <Flashcard {card} {revealed} {instant} onreveal={() => post({ type: "reveal", via: "pointer" })} />
@@ -238,8 +267,18 @@
         {/key}
       </div>
     </div>
+  {:else if phone}
+    <div class="caught-up">
+      <Icon name="check" size={28} />
+      <h1>All caught up</h1>
+      <p>Nothing left to study right now.</p>
+    </div>
   {/if}
 </main>
+
+{#if phone && card}
+  <PhoneControls card={card.id} {revealed} {preview} intervals={card.intervals} />
+{/if}
 
 <style>
   /* Room above for the toolbar and below for the answer buttons floating there. */
@@ -253,6 +292,39 @@
        `scrollbar-gutter: stable both-edges`. A trackpad or wheel still scrolls. */
     scrollbar-width: none;
     padding: 64px 40px 104px;
+  }
+
+  /* On the phone: clear of the bars at the top and bottom and of the safe areas, with
+     less room at the sides. Momentum scrolling ends at the edge rather than bouncing the
+     bars along. */
+  main.phone {
+    padding: calc(var(--safe-top) + var(--bar-height) + 4px) calc(var(--safe-right) + 16px)
+      calc(max(var(--safe-bottom), 16px) + var(--controls-height) + 32px) calc(var(--safe-left) + 16px);
+    overscroll-behavior: contain;
+  }
+
+  /* Nothing to study: in the middle of the screen, as the Mac's window shows it. */
+  .caught-up {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    flex: 1;
+    gap: 6px;
+    padding-bottom: var(--bar-height);
+    color: var(--secondary-label);
+    text-align: center;
+  }
+
+  .caught-up h1 {
+    margin: 6px 0 0;
+    color: var(--label);
+    font-size: var(--font-title);
+    font-weight: 600;
+  }
+
+  .caught-up p {
+    margin: 0;
   }
 
   /* The card sits at the top, centered across, and grows downward. */

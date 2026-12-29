@@ -1,6 +1,6 @@
 <script lang="ts">
   // A few SF Symbols–like glyphs, drawn on a 20-unit grid in the current text color.
-  type Name = "speaker" | "speaker-playing" | "speaker-slash" | "photo" | "sparkle" | "retry" | "clock" | "warning" | "eye";
+  type Name = "speaker" | "speaker-playing" | "speaker-slash" | "photo" | "sparkle" | "retry" | "clock" | "warning" | "eye" | "undo" | "ellipsis" | "pause" | "check";
   let { name, size = 16 }: { name: Name; size?: number } = $props();
 </script>
 
@@ -22,6 +22,18 @@
   {:else if name === "eye"}
     <path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
     <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+  {:else if name === "undo"}
+    <path d="M7.5 4.5L4 8l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M4.5 8h7a4.25 4.25 0 0 1 0 8.5H8.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+  {:else if name === "ellipsis"}
+    <circle cx="4.5" cy="10" r="1.4" fill="currentColor" />
+    <circle cx="10" cy="10" r="1.4" fill="currentColor" />
+    <circle cx="15.5" cy="10" r="1.4" fill="currentColor" />
+  {:else if name === "pause"}
+    <circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.5" />
+    <path d="M8.2 7.3v5.4M11.8 7.3v5.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+  {:else if name === "check"}
+    <path d="M4.5 10.5l3.6 3.6 7.4-8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
   {:else if name === "photo"}
     <rect x="2.5" y="4" width="15" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5" />
     <circle cx="7" cy="8.5" r="1.5" fill="currentColor" />

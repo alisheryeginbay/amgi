@@ -223,6 +223,22 @@
     align-items: center;
   }
 
+  /* A phone's narrow card: less padding, and text at the reader's text size. */
+  :global(:root[data-platform="ios"]) .body {
+    padding: 24px 20px;
+    font-size: var(--font-card);
+  }
+
+  :global(:root[data-platform="ios"]) .answer {
+    margin: 24px -20px 0;
+    padding: 24px 20px 0;
+  }
+
+  /* Display math too wide for the phone scrolls across rather than past the card. */
+  :global(:root[data-platform="ios"]) .body :global(math.tml-display) {
+    overflow-x: auto;
+  }
+
   /* Basic: the question, then the answer below it. */
   .question,
   .answer {
@@ -248,6 +264,12 @@
     font: inherit;
     font-size: 18px;
     outline: none;
+  }
+
+  /* At least 16px, below which iOS zooms in on a focused box. */
+  :global(:root[data-platform="ios"]) .typed {
+    font-size: max(16px, 1.05rem);
+    padding: 10px 12px;
   }
 
   .typed:focus {

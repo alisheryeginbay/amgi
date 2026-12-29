@@ -50,8 +50,41 @@
     transition: background 0.15s;
   }
 
-  button:hover:not(:disabled) {
+  /* Only under a pointer, which a tap would leave shaded; a tap shades it while pressed. */
+  @media (hover: hover) {
+    button:hover:not(:disabled) {
+      background: var(--fill-strong);
+    }
+
+    .compact:hover:not(:disabled) {
+      background: none;
+      color: var(--accent);
+    }
+  }
+
+  /* A larger target on the phone; the inline speaker keeps its size but takes taps
+     from around it. */
+  :global(:root[data-platform="ios"]) button:not(.compact) {
+    width: 44px;
+    height: 44px;
+  }
+
+  :global(:root[data-platform="ios"]) button:active:not(:disabled) {
     background: var(--fill-strong);
+  }
+
+  :global(:root[data-platform="ios"]) .compact {
+    position: relative;
+  }
+
+  :global(:root[data-platform="ios"]) .compact::after {
+    content: "";
+    position: absolute;
+    inset: -12px;
+  }
+
+  :global(:root[data-platform="ios"]) .compact:active:not(:disabled) {
+    background: none;
   }
 
   button:active:not(:disabled) {
@@ -76,7 +109,6 @@
     transition: color 0.15s;
   }
 
-  .compact:hover:not(:disabled),
   .compact.playing {
     background: none;
     color: var(--accent);
